@@ -3392,42 +3392,19 @@ app.get(['/stripe/subscription-status', '/api/stripe/subscription-status'], asyn
     try {
         const email = String(req.query.email || '').trim();
         if (!email) return res.status(400).json({ error: 'missing_email' });
-        const customers = await stripeClient!.customers.list({ email, limit: 1 });
-        if (!customers.data.length) return res.json({ active: false, status: 'none' });
-        const custId = customers.data[0].id;
-        const subs = await stripeClient!.subscriptions.list({ customer: custId, status: 'all', limit: 10 });
-        const activeSub = subs.data.find(s => s.status === 'active' || s.status === 'trialing');
-        if (activeSub) {
-            return res.json({
-                active: true, status: activeSub.status,
-                currentPeriodEnd: activeSub.current_period_end, customerId: custId,
-            });
-        }
-        // Early-access one-time purchase: there is no subscription object, so access is granted
-        // by a completed, paid Checkout in payment mode — and it lasts ONE YEAR from the
-        // purchase date (the beta "$99 for one year" deal). We track the latest qualifying
-        // payment and expose its expiry as currentPeriodEnd.
-        let oneTimeExpiry: number | null = null;   // unix seconds
-        try {
-            const sessions = await stripeClient!.checkout.sessions.list({ customer: custId, limit: 100 });
-            const ONE_YEAR = 365 * 24 * 3600;
-            const nowSec = Math.floor(Date.now() / 1000);
-            for (const s of sessions.data as any[]) {
-                if (s.mode === 'payment' && s.status === 'complete' && s.payment_status === 'paid' && s.created) {
-                    const exp = s.created + ONE_YEAR;
-                    if (exp > nowSec && (oneTimeExpiry == null || exp > oneTimeExpiry)) oneTimeExpiry = exp;
-                }
-            }
-        } catch (e) { /* fall through to inactive */ }
-        const oneTimePaid = oneTimeExpiry != null;
-        const __status = oneTimePaid ? 'paid' : (subs.data[0]?.status || 'none');
-        __logSubscriptionCheck('stripe', ('' + ((req.query && (req.query.email || req.query.user)) || '')),
-            oneTimePaid, 'via=stripe status=' + __status + ' customer=' + (custId || '(none)'));
+        // The SAME entitlement rule the gates use. This route and subscriptionSource each
+        // used to work it out for themselves, and only this one knew about the early-access
+        // one-time purchase -- so the app said subscribed and the credit gate said no, about
+        // the same paying customer. One function now answers it for both.
+        const ent = await stripeEntitlement(email);
+        if (!ent.customerId) return res.json({ active: false, status: 'none' });
+        __logSubscriptionCheck('stripe', email, ent.active,
+            'via=stripe status=' + ent.status + ' customer=' + ent.customerId);
         return res.json({
-            active: oneTimePaid,
-            status: __status,
-            currentPeriodEnd: oneTimeExpiry,
-            customerId: custId,
+            active: ent.active,
+            status: ent.status,
+            currentPeriodEnd: ent.expiry,
+            customerId: ent.customerId,
         });
     } catch (e: any) {
         return res.status(500).json({ error: 'stripe_error', error_description: e?.message || String(e) });
@@ -7380,6 +7357,64 @@ function isDesignScript(p: string): boolean {
 const __subCache = new Map<string, { active: boolean; at: number }>();
 const SUB_CACHE_MS = 60_000;
 
+// WHAT ENTITLES SOMEONE, IN ONE PLACE.
+//
+// There are two ways to be entitled and there were two implementations of the question.
+// /stripe/subscription-status knew both: an active or trialing subscription, AND the
+// early-access one-time purchase -- a completed, paid Checkout in payment mode, good for a
+// year from the purchase date. subscriptionSource, which is what every gate in this file
+// actually calls, knew only the first.
+//
+// So someone who bought the beta year was told by the app that they were subscribed, and
+// refused by the AI credit gate, which is a worse state than either answer on its own: the
+// product disagreed with itself about a customer who had paid. Both now read this.
+//
+// Returns the facts; the callers decide what to say about them.
+async function stripeEntitlement(email: string): Promise<{
+    active: boolean; status: string; expiry: number | null; customerId: string | null;
+}> {
+    const key = ('' + (email || '')).trim().toLowerCase();
+    const none: { active: boolean; status: string; expiry: number | null; customerId: string | null } =
+        { active: false, status: 'none', expiry: null, customerId: null };
+    if (!stripeClient || !key) return none;
+
+    const customers = await stripeClient.customers.list({ email: key, limit: 1 });
+    const cust = customers.data[0];
+    if (!cust) return none;
+
+    const subs = await stripeClient.subscriptions.list({ customer: cust.id, status: 'all', limit: 10 });
+    // 'active' and 'trialing' entitle. past_due / incomplete / incomplete_expired /
+    // canceled do not.
+    const good = subs.data.find((x: any) => x.status === 'active' || x.status === 'trialing');
+    if (good) {
+        return {
+            active: true, status: good.status,
+            expiry: (good as any).current_period_end ?? null, customerId: cust.id,
+        };
+    }
+
+    // The early-access one-time purchase: no subscription object exists, so entitlement
+    // comes from the most recent completed, paid Checkout in payment mode, and lasts one
+    // year from it.
+    let oneTimeExpiry: number | null = null;
+    try {
+        const sessions = await stripeClient.checkout.sessions.list({ customer: cust.id, limit: 100 });
+        const ONE_YEAR = 365 * 24 * 3600;
+        const nowSec = Math.floor(Date.now() / 1000);
+        for (const ss of sessions.data as any[]) {
+            if (ss.mode === 'payment' && ss.status === 'complete' && ss.payment_status === 'paid' && ss.created) {
+                const exp = ss.created + ONE_YEAR;
+                if (exp > nowSec && (oneTimeExpiry == null || exp > oneTimeExpiry)) oneTimeExpiry = exp;
+            }
+        }
+    } catch (e) { /* no one-time entitlement readable; the subscription answer stands */ }
+
+    if (oneTimeExpiry != null) {
+        return { active: true, status: 'paid', expiry: oneTimeExpiry, customerId: cust.id };
+    }
+    return { active: false, status: (subs.data[0] && subs.data[0].status) || 'none', expiry: null, customerId: cust.id };
+}
+
 async function subscriptionSource(email: string): Promise<{ allowed: boolean; via: string; detail: string }> {
     const key = ('' + (email || '')).trim().toLowerCase();
     if (!key || key.indexOf('@') < 0) return { allowed: false, via: 'none', detail: 'no-email' };
@@ -7396,25 +7431,16 @@ async function subscriptionSource(email: string): Promise<{ allowed: boolean; vi
     }
 
     try {
-        const customers = await stripeClient.customers.list({ email: key, limit: 1 });
-        const cust = customers.data[0];
-        if (!cust) {
+        const ent = await stripeEntitlement(key);
+        if (!ent.customerId) {
             __subCache.set(key, { active: false, at: Date.now() });
-            return { allowed: false, via: 'stripe', detail: 'no_customer' };
+            // Names the address that was looked up. The commonest reason a paying customer
+            // is refused is that they are signed in with one address and bought with
+            // another, and "no_customer" alone never said which one was checked.
+            return { allowed: false, via: 'stripe', detail: 'no_customer:' + key };
         }
-        const subs = await stripeClient.subscriptions.list({
-            customer: cust.id, status: 'all', limit: 10,
-        });
-        // 'active' and 'trialing' are the statuses that entitle. past_due / incomplete /
-        // incomplete_expired / canceled do not.
-        const good = subs.data.find((x: any) => x.status === 'active' || x.status === 'trialing');
-        const active = !!good;
-        __subCache.set(key, { active, at: Date.now() });
-        return {
-            allowed: active,
-            via: 'stripe',
-            detail: (good && good.status) || (subs.data[0] && subs.data[0].status) || 'none',
-        };
+        __subCache.set(key, { active: ent.active, at: Date.now() });
+        return { allowed: ent.active, via: 'stripe', detail: ent.status };
     } catch (e: any) {
         // An API error is not proof of anything, but with one source there is nothing to fall
         // back to. Fail closed and say why, rather than quietly granting.
