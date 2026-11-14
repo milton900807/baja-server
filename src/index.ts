@@ -3405,6 +3405,9 @@ app.get(['/stripe/subscription-status', '/api/stripe/subscription-status'], asyn
             status: ent.status,
             currentPeriodEnd: ent.expiry,
             customerId: ent.customerId,
+            // How many customer records carry this address. More than one is normal and is
+            // the thing to know when an answer looks wrong.
+            customers: ent.customers ?? 1,
         });
     } catch (e: any) {
         return res.status(500).json({ error: 'stripe_error', error_description: e?.message || String(e) });
@@ -7371,48 +7374,70 @@ const SUB_CACHE_MS = 60_000;
 //
 // Returns the facts; the callers decide what to say about them.
 async function stripeEntitlement(email: string): Promise<{
-    active: boolean; status: string; expiry: number | null; customerId: string | null;
+    active: boolean; status: string; expiry: number | null; customerId: string | null; customers?: number;
 }> {
     const key = ('' + (email || '')).trim().toLowerCase();
-    const none: { active: boolean; status: string; expiry: number | null; customerId: string | null } =
+    const none: { active: boolean; status: string; expiry: number | null; customerId: string | null; customers?: number } =
         { active: false, status: 'none', expiry: null, customerId: null };
     if (!stripeClient || !key) return none;
 
-    const customers = await stripeClient.customers.list({ email: key, limit: 1 });
-    const cust = customers.data[0];
-    if (!cust) return none;
+    // EVERY CUSTOMER AT THIS ADDRESS, NOT THE FIRST ONE.
+    //
+    // Stripe makes a NEW customer record for a Checkout that was not told to reuse one, so
+    // one person's email routinely has several. Asking for limit: 1 and reading data[0]
+    // therefore checked an arbitrary one of them -- and someone whose payment landed on the
+    // second record looked, to this code, exactly like someone who had never paid: a
+    // customer exists, with nothing on it.
+    const customers = await stripeClient.customers.list({ email: key, limit: 10 });
+    const list = customers.data || [];
+    if (!list.length) return none;
 
-    const subs = await stripeClient.subscriptions.list({ customer: cust.id, status: 'all', limit: 10 });
-    // 'active' and 'trialing' entitle. past_due / incomplete / incomplete_expired /
-    // canceled do not.
-    const good = subs.data.find((x: any) => x.status === 'active' || x.status === 'trialing');
-    if (good) {
-        return {
-            active: true, status: good.status,
-            expiry: (good as any).current_period_end ?? null, customerId: cust.id,
-        };
-    }
+    let fallbackStatus = 'none';
+    let bestExpiry: number | null = null;
+    let bestCustomer: string | null = null;
 
-    // The early-access one-time purchase: no subscription object exists, so entitlement
-    // comes from the most recent completed, paid Checkout in payment mode, and lasts one
-    // year from it.
-    let oneTimeExpiry: number | null = null;
-    try {
-        const sessions = await stripeClient.checkout.sessions.list({ customer: cust.id, limit: 100 });
-        const ONE_YEAR = 365 * 24 * 3600;
-        const nowSec = Math.floor(Date.now() / 1000);
-        for (const ss of sessions.data as any[]) {
-            if (ss.mode === 'payment' && ss.status === 'complete' && ss.payment_status === 'paid' && ss.created) {
-                const exp = ss.created + ONE_YEAR;
-                if (exp > nowSec && (oneTimeExpiry == null || exp > oneTimeExpiry)) oneTimeExpiry = exp;
-            }
+    for (const cust of list) {
+        const subs = await stripeClient.subscriptions.list({ customer: cust.id, status: 'all', limit: 10 });
+        // 'active' and 'trialing' entitle. past_due / incomplete / incomplete_expired /
+        // canceled do not.
+        const good = subs.data.find((x: any) => x.status === 'active' || x.status === 'trialing');
+        if (good) {
+            return {
+                active: true, status: good.status,
+                expiry: (good as any).current_period_end ?? null,
+                customerId: cust.id, customers: list.length,
+            };
         }
-    } catch (e) { /* no one-time entitlement readable; the subscription answer stands */ }
+        if (fallbackStatus === 'none' && subs.data[0] && subs.data[0].status) {
+            fallbackStatus = subs.data[0].status;
+        }
 
-    if (oneTimeExpiry != null) {
-        return { active: true, status: 'paid', expiry: oneTimeExpiry, customerId: cust.id };
+        // The early-access one-time purchase: no subscription object exists, so entitlement
+        // comes from the most recent completed, paid Checkout in payment mode, and lasts one
+        // year from it.
+        try {
+            const sessions = await stripeClient.checkout.sessions.list({ customer: cust.id, limit: 100 });
+            const ONE_YEAR = 365 * 24 * 3600;
+            const nowSec = Math.floor(Date.now() / 1000);
+            for (const ss of sessions.data as any[]) {
+                if (ss.mode === 'payment' && ss.status === 'complete' && ss.payment_status === 'paid' && ss.created) {
+                    const exp = ss.created + ONE_YEAR;
+                    if (exp > nowSec && (bestExpiry == null || exp > bestExpiry)) {
+                        bestExpiry = exp; bestCustomer = cust.id;
+                    }
+                }
+            }
+        } catch (e) { /* no one-time entitlement readable here; keep looking */ }
     }
-    return { active: false, status: (subs.data[0] && subs.data[0].status) || 'none', expiry: null, customerId: cust.id };
+
+    if (bestExpiry != null) {
+        return { active: true, status: 'paid', expiry: bestExpiry,
+                 customerId: bestCustomer, customers: list.length };
+    }
+    // Reports how many records were searched, so "not entitled" can be told apart from
+    // "looked in the wrong place".
+    return { active: false, status: fallbackStatus, expiry: null,
+             customerId: list[0].id, customers: list.length };
 }
 
 async function subscriptionSource(email: string): Promise<{ allowed: boolean; via: string; detail: string }> {
