@@ -7330,6 +7330,25 @@ function freeUserKey(req: any): string {
         (req && req.body && req.body.user) || ''
     ).trim().toLowerCase();
 }
+// WHO IS THIS, ANSWERED ONCE.
+//
+// freeUserKey returns whatever the client sent, which is either a plain address or the
+// encrypted hex id this codebase also uses -- canonicalUserEmail exists precisely to decode
+// the second form. creditGate resolved it; freeCharge and /free-quota did not. So a client
+// identifying itself with the token was a subscriber to the AI credit gate and an anonymous
+// free user to the design meter, from the same request. Two answers to one question again.
+//
+// Returns the metering key and the address to check a subscription against, which are NOT
+// always the same thing. A junk identifier that is neither an address nor decodable still
+// meters under itself, as it did before: resolving it to "" would have turned every
+// unrecognised id into an unmetered one, which is a hole, not a fix.
+function meterIdentity(req: any): { key: string; email: string } {
+    const raw = freeUserKey(req);
+    if (!raw) return { key: '', email: '' };
+    const email = canonicalUserEmail(raw);
+    return { key: email || raw, email };
+}
+
 function freeUsedFor(email: string): { design: number; offtarget: number } {
     const all = loadFreeUsage();
     const rec: any = all[email];
@@ -7539,9 +7558,9 @@ async function isSubscribed(email: string): Promise<boolean> {
 async function freeCharge(req: any, metric: 'design' | 'offtarget', want: number)
     : Promise<{ allowed: number; gate: any | null; metered: boolean }> {
     const n = Math.max(0, Math.floor(want || 0));
-    const email = freeUserKey(req);
+    const { key: email, email: addr } = meterIdentity(req);
     if (!email) return { allowed: n, gate: null, metered: false };
-    if (await isSubscribed(email)) return { allowed: n, gate: null, metered: false };
+    if (addr && await isSubscribed(addr)) return { allowed: n, gate: null, metered: false };
 
     const used = freeUsedFor(email);
     const limit = freeLimitFor(metric);
@@ -7602,7 +7621,7 @@ async function creditGate(req: any, scriptPath: string): Promise<any | null> {
         const name = String(scriptPath || '').split('/').pop()!.replace(/\.py$/i, '');
         const spends = Array.isArray(g.ai_scripts) && g.ai_scripts.indexOf(name) >= 0;
         if (!spends) return null;
-        const email = canonicalUserEmail(freeUserKey(req));
+        const email = meterIdentity(req).email;
         if (!email) return null;                      // unidentified: not metered
         if (await isSubscribed(email)) return null;
         const used = Number((g.balances || {})[email] || 0);
@@ -7701,8 +7720,8 @@ function __logSubscriptionCheck(source: string, email: string, subscribed: boole
 
 app.get('/free-quota', async (req, res) => {
     try {
-        const email = freeUserKey(req);
-        const src = await subscriptionSource(email);
+        const { key: email, email: addr } = meterIdentity(req);
+        const src = await subscriptionSource(addr);
         const subscribed = src.allowed;
         const used = freeUsedFor(email);
         __logSubscriptionCheck('free-quota', email, subscribed,
