@@ -3388,7 +3388,10 @@ async function resolvePriceId(idOrProduct: string): Promise<string> {
 
 // Is there an active/trialing subscription for this email?
 app.get(['/stripe/subscription-status', '/api/stripe/subscription-status'], async (req: any, res: any) => {
-    if (!stripeReady(res)) return;
+    // THE ENTITLEMENT QUESTION IS ASKED BEFORE ANY REASON TO REFUSE, for the same two
+    // reasons it is in subscriptionSource. A comped address is entitled with no Stripe key
+    // at all, so stripeReady's 500 cannot come first; and a comp has no customer record,
+    // because no payment created one, so a missing customerId cannot mean "no".
     try {
         const email = String(req.query.email || '').trim();
         if (!email) return res.status(400).json({ error: 'missing_email' });
@@ -3397,16 +3400,25 @@ app.get(['/stripe/subscription-status', '/api/stripe/subscription-status'], asyn
         // one-time purchase -- so the app said subscribed and the credit gate said no, about
         // the same paying customer. One function now answers it for both.
         const ent = await stripeEntitlement(email);
-        if (!ent.customerId) return res.json({ active: false, status: 'none' });
         __logSubscriptionCheck('stripe', email, ent.active,
-            'via=stripe status=' + ent.status + ' customer=' + ent.customerId);
+            'via=stripe status=' + ent.status + ' customer=' + (ent.customerId || '(none)'));
+        if (!ent.active && !ent.customerId) {
+            if (!stripeClient) {
+                return res.status(500).json({
+                    error: 'stripe_not_configured',
+                    error_description: 'Set STRIPE_SECRET_KEY on the server.',
+                });
+            }
+            return res.json({ active: false, status: 'none', currentPeriodEnd: null, customerId: null, customers: 0 });
+        }
         return res.json({
             active: ent.active,
             status: ent.status,
             currentPeriodEnd: ent.expiry,
             customerId: ent.customerId,
             // How many customer records carry this address. More than one is normal and is
-            // the thing to know when an answer looks wrong.
+            // the thing to know when an answer looks wrong. Zero means the answer did not
+            // come from a customer record at all, which today means a comp.
             customers: ent.customers ?? 1,
         });
     } catch (e: any) {
