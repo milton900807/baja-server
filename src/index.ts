@@ -3250,6 +3250,332 @@ const OIDC_TOKEN_PROVIDERS: { [k: string]: any } = {
     },
 };
 
+// ---------------------------------------------------------------------------------------
+// GMAIL, READ ONLY: a user connects their own mailbox and the editor reads dates out of it.
+//
+// WHY ANY OF THIS IS HERE AND NOT IN THE BROWSER. A refresh token is the mailbox: whoever
+// holds it can read that mail until it is revoked. It is never sent to the browser, never
+// written to a log, and never returned by an endpoint. The browser gets a popup, a consent
+// screen it recognises, and afterwards a yes/no.
+//
+// THE FLOW, AND WHY IT USES THE SERVER AS THE REDIRECT. The app's sign-in already redirects
+// to /auth/callback and replaces the session when it lands there; sending a Gmail consent
+// through the same door would sign the user in again in the middle of reading their mail.
+// So the consent returns HERE instead, to an address that does one thing: swap the code for
+// tokens, keep the refresh token, and close the window.
+//
+// THE STATE IS MADE HERE TOO, not by the browser. It is the only thing tying the window that
+// comes back to the person who opened it, so it is minted server-side, kept for ten minutes,
+// and spent once.
+//
+// WHAT GOOGLE NEEDS BEFORE THIS WORKS AT ALL (not something code can do):
+//   - gmail.readonly added to the OAuth consent screen. It is a RESTRICTED scope: Google
+//     verification plus an annual third-party security assessment for a production app.
+//     Until that is granted, only accounts listed as test users on the consent screen can
+//     get through this, which is enough to build and try it.
+//   - this exact redirect URI registered on the OAuth client: <server origin>/gmail/callback
+//   - GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET in the server env (already used by /oidc/token)
+//   - GMAIL_TOKEN_KEY: 32 bytes of hex, the key the stored tokens are encrypted with. Set it
+//     and keep it: lose it and every connection has to be made again, which is a nuisance
+//     and not a breach.
+const GMAIL_SCOPE = 'https://www.googleapis.com/auth/gmail.readonly';
+const GMAIL_FILE = path.join(environment.userData, 'gmail-tokens.json');
+const GMAIL_REDIRECT = () => (process.env.GMAIL_REDIRECT_URI
+    || ((process.env.PUBLIC_API_ORIGIN || '').replace(/\/+$/, '') + '/gmail/callback'));
+
+// state -> who it belongs to. In memory: a consent that outlives a server restart is a
+// consent nobody is waiting for any more.
+const __gmailStates = new Map<string, { email: string, verifier: string, ts: number }>();
+
+function __gmailKey(): Buffer {
+    const hex = ('' + (process.env.GMAIL_TOKEN_KEY || '')).trim();
+    if (/^[0-9a-f]{64}$/i.test(hex)) return Buffer.from(hex, 'hex');
+    // No key set: derive one from the server's existing secret so this works out of the box
+    // on a dev box. It is written down in the comment above as a thing to set properly.
+    return crypto.createHash('sha256').update('gmail:' + secretKeyHex).digest();
+}
+
+function __gmailSeal(plain: string): string {
+    const iv12 = crypto.randomBytes(12);
+    const c = crypto.createCipheriv('aes-256-gcm', __gmailKey(), iv12);
+    const enc = Buffer.concat([c.update(plain, 'utf8'), c.final()]);
+    return [iv12.toString('base64'), c.getAuthTag().toString('base64'), enc.toString('base64')].join('.');
+}
+
+function __gmailOpen(sealed: string): string {
+    const parts = ('' + sealed).split('.');
+    if (parts.length !== 3) return '';
+    try {
+        const d = crypto.createDecipheriv('aes-256-gcm', __gmailKey(), Buffer.from(parts[0], 'base64'));
+        d.setAuthTag(Buffer.from(parts[1], 'base64'));
+        return Buffer.concat([d.update(Buffer.from(parts[2], 'base64')), d.final()]).toString('utf8');
+    } catch (e) { return ''; }
+}
+
+function __gmailAll(): any {
+    try {
+        return fs.existsSync(GMAIL_FILE) ? (JSON.parse(fs.readFileSync(GMAIL_FILE, 'utf-8') || '{}') || {}) : {};
+    } catch (e) { return {}; }
+}
+
+function __gmailSave(all: any) {
+    fs.writeFileSync(GMAIL_FILE, JSON.stringify(all, null, 1), { mode: 0o600 });
+    try { fs.chmodSync(GMAIL_FILE, 0o600); } catch (e) { /* already ours */ }
+}
+
+function __gmailRecord(email: string): any {
+    const who = canonicalUserEmail(email);
+    if (!who) return null;
+    const rec = __gmailAll()[who];
+    return (rec && rec.refresh) ? rec : null;
+}
+
+// An access token, fresh. Google's live about an hour; the refresh token is what is kept.
+async function __gmailAccessToken(email: string): Promise<{ token?: string, error?: string }> {
+    const rec = __gmailRecord(email);
+    if (!rec) return { error: 'not_connected' };
+    const clientId = process.env.GOOGLE_CLIENT_ID, clientSecret = process.env.GOOGLE_CLIENT_SECRET;
+    if (!clientId || !clientSecret) return { error: 'server_not_configured' };
+    const refresh = __gmailOpen(rec.refresh);
+    if (!refresh) return { error: 'stored_token_unreadable' };
+    const body = new URLSearchParams({
+        grant_type: 'refresh_token', refresh_token: refresh,
+        client_id: String(clientId), client_secret: String(clientSecret),
+    });
+    const r = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+    });
+    const j: any = await r.json().catch(() => ({}));
+    if (!r.ok || !j.access_token) {
+        // A refresh that Google refuses means the user took the access away, or it expired
+        // from disuse. The record goes, so the next ask starts a clean consent rather than
+        // failing the same way for ever.
+        if (j && (j.error === 'invalid_grant' || j.error === 'unauthorized_client')) {
+            try {
+                const all = __gmailAll();
+                delete all[canonicalUserEmail(email)];
+                __gmailSave(all);
+            } catch (e) { }
+            return { error: 'access_revoked' };
+        }
+        return { error: 'refresh_failed' };
+    }
+    return { token: String(j.access_token) };
+}
+
+// Where the editor sends the user to say yes. The URL is built here because the state in it
+// is minted here.
+app.post(['/gmail/start', '/api/gmail/start'], async (req: any, res: any) => {
+    try {
+        const who = canonicalUserEmail(claimedEmail(req) || (req.body || {}).user);
+        if (!who) return res.status(400).json({ error: 'no_user' });
+        const clientId = process.env.GOOGLE_CLIENT_ID;
+        if (!clientId || !process.env.GOOGLE_CLIENT_SECRET) {
+            return res.status(500).json({ error: 'server_not_configured',
+                error_description: 'Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.' });
+        }
+        const redirect = GMAIL_REDIRECT();
+        if (!/^https?:\/\/.+\/gmail\/callback$/.test(redirect)) {
+            return res.status(500).json({ error: 'no_redirect_uri',
+                error_description: 'Set PUBLIC_API_ORIGIN (or GMAIL_REDIRECT_URI) to this '
+                    + 'server’s public address, and register <origin>/gmail/callback on the '
+                    + 'Google OAuth client.' });
+        }
+        const state = crypto.randomBytes(24).toString('hex');
+        const verifier = crypto.randomBytes(48).toString('base64url');
+        const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+        // Ten minutes, and a sweep of the stale ones while we are here.
+        const cutoff = Date.now() - 10 * 60 * 1000;
+        for (const [k, v] of Array.from(__gmailStates.entries())) if (v.ts < cutoff) __gmailStates.delete(k);
+        __gmailStates.set(state, { email: who, verifier, ts: Date.now() });
+
+        const params = new URLSearchParams({
+            client_id: String(clientId), redirect_uri: redirect, response_type: 'code',
+            scope: GMAIL_SCOPE, state,
+            // offline + consent is what makes Google hand over a refresh token. Without
+            // prompt=consent it returns one only the very first time an account ever
+            // approves, so a reconnection after a revoke would come back with none.
+            access_type: 'offline', prompt: 'consent', include_granted_scopes: 'false',
+            login_hint: who,
+        });
+        return res.json({ url: 'https://accounts.google.com/o/oauth2/v2/auth?' + params.toString(),
+            state, redirect_uri: redirect });
+    } catch (err: any) {
+        return res.status(500).json({ error: 'start_failed', error_description: String(err && err.message || err) });
+    }
+});
+
+// Where Google sends the user back. This page talks to the window that opened it and closes.
+app.get(['/gmail/callback', '/api/gmail/callback'], async (req: any, res: any) => {
+    const done = (ok: boolean, message: string) => {
+        // No token, no code and no address in this page: it is a yes or a no.
+        const safe = String(message).replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' } as any)[c]);
+        res.set('Content-Type', 'text/html; charset=utf-8');
+        res.set('Cache-Control', 'no-store');
+        return res.send('<!doctype html><meta charset="utf-8"><title>'
+            + (ok ? 'Connected' : 'Not connected') + '</title>'
+            + '<body style="font:14px system-ui;padding:28px;color:#0a2540">'
+            + '<p>' + safe + '</p><p style="color:#6b8299">You can close this window.</p>'
+            + '<script>try{window.opener&&window.opener.postMessage({source:"baja-gmail",ok:'
+            + (ok ? 'true' : 'false') + '},"*")}catch(e){};setTimeout(function(){try{window.close()}catch(e){}},'
+            + (ok ? '600' : '4000') + ')</script></body>');
+    };
+    try {
+        const q = req.query || {};
+        if (q.error) return done(false, 'Google said: ' + String(q.error));
+        const state = String(q.state || '');
+        const pending = __gmailStates.get(state);
+        __gmailStates.delete(state);                 // spent, whatever happens next
+        if (!pending) return done(false, 'That consent window has expired. Ask again.');
+        if (Date.now() - pending.ts > 10 * 60 * 1000) return done(false, 'That consent window has expired. Ask again.');
+        const code = String(q.code || '');
+        if (!code) return done(false, 'Google sent no code back.');
+
+        const body = new URLSearchParams({
+            grant_type: 'authorization_code', code,
+            client_id: String(process.env.GOOGLE_CLIENT_ID || ''),
+            client_secret: String(process.env.GOOGLE_CLIENT_SECRET || ''),
+            redirect_uri: GMAIL_REDIRECT(), code_verifier: pending.verifier,
+        });
+        const r = await fetch('https://oauth2.googleapis.com/token', {
+            method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: body.toString(),
+        });
+        const j: any = await r.json().catch(() => ({}));
+        if (!r.ok || !j.refresh_token) {
+            // Said plainly, because the commonest cause is a consent screen that has not been
+            // given the scope rather than anything wrong with the request.
+            return done(false, j && j.error_description ? String(j.error_description)
+                : (j && j.error ? String(j.error)
+                    : 'Google returned no refresh token. Check that gmail.readonly is on the '
+                    + 'consent screen and that this account is allowed to use it.'));
+        }
+        // Which mailbox was actually approved, which need not be the one that asked.
+        let mailbox = '';
+        try {
+            const pr = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/profile',
+                { headers: { Authorization: 'Bearer ' + j.access_token } });
+            const pj: any = await pr.json().catch(() => ({}));
+            mailbox = String(pj && pj.emailAddress || '');
+        } catch (e) { mailbox = ''; }
+
+        const all = __gmailAll();
+        all[pending.email] = {
+            refresh: __gmailSeal(String(j.refresh_token)),
+            mailbox, scope: String(j.scope || GMAIL_SCOPE), since: new Date().toISOString(),
+        };
+        __gmailSave(all);
+        try { console.log('gmail connected for', pending.email, mailbox ? ('(' + mailbox + ')') : ''); } catch (e) { }
+        return done(true, 'Connected' + (mailbox ? (' ' + mailbox) : '') + '.');
+    } catch (err: any) {
+        return done(false, 'Something went wrong: ' + String(err && err.message || err));
+    }
+});
+
+app.get(['/gmail/status', '/api/gmail/status'], async (req: any, res: any) => {
+    const who = canonicalUserEmail(claimedEmail(req));
+    if (!who) return res.status(400).json({ error: 'no_user' });
+    const rec = __gmailRecord(who);
+    return res.json({ connected: !!rec, mailbox: rec ? (rec.mailbox || '') : '',
+        since: rec ? (rec.since || '') : '' });
+});
+
+app.post(['/gmail/disconnect', '/api/gmail/disconnect'], async (req: any, res: any) => {
+    const who = canonicalUserEmail(claimedEmail(req) || (req.body || {}).user);
+    if (!who) return res.status(400).json({ error: 'no_user' });
+    const all = __gmailAll();
+    const rec = all[who];
+    delete all[who];
+    __gmailSave(all);
+    // Told to Google as well, so "disconnect" means what it says rather than only forgetting
+    // on this side.
+    try {
+        const refresh = rec && rec.refresh ? __gmailOpen(rec.refresh) : '';
+        if (refresh) {
+            await fetch('https://oauth2.googleapis.com/revoke', {
+                method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: new URLSearchParams({ token: refresh }).toString(),
+            });
+        }
+    } catch (e) { /* forgotten here either way */ }
+    return res.json({ connected: false });
+});
+
+// The mail itself: subjects, dates and plain text, for the editor to read dates out of.
+app.post(['/gmail/messages', '/api/gmail/messages'], async (req: any, res: any) => {
+    try {
+        const b = (req.body && typeof req.body === 'object') ? req.body : {};
+        const who = canonicalUserEmail(claimedEmail(req) || b.user);
+        if (!who) return res.status(400).json({ error: 'no_user' });
+        const got = await __gmailAccessToken(who);
+        if (got.error) return res.status(got.error === 'not_connected' ? 404 : 400).json({ error: got.error });
+
+        // A SEARCH, NOT A MAILBOX. The default is the last fortnight, and the cap is low:
+        // this exists to read dates out of recent mail, not to copy a mailbox anywhere.
+        const q = String(b.query || 'newer_than:14d -in:spam -in:trash').slice(0, 300);
+        let max = parseInt(String(b.max || 25), 10);
+        if (!isFinite(max) || max < 1) max = 25;
+        max = Math.min(max, 50);
+
+        const auth = { Authorization: 'Bearer ' + got.token };
+        const listUrl = 'https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults='
+            + max + '&q=' + encodeURIComponent(q);
+        const lr = await fetch(listUrl, { headers: auth });
+        const lj: any = await lr.json().catch(() => ({}));
+        if (!lr.ok) return res.status(400).json({ error: 'gmail_list_failed', detail: lj && lj.error });
+        const ids = (lj.messages || []).map((m: any) => String(m.id)).slice(0, max);
+
+        const header = (hs: any[], name: string) => {
+            for (const h of (hs || [])) if (String(h.name || '').toLowerCase() === name) return String(h.value || '');
+            return '';
+        };
+        const textOf = (payload: any): string => {
+            // Plain text if there is any; HTML stripped only as a fallback. Walked rather
+            // than reached into: a forwarded thread nests parts several deep.
+            const out: string[] = [];
+            const walk = (part: any, depth: number) => {
+                if (!part || depth > 8 || out.join('').length > 20000) return;
+                const mime = String(part.mimeType || '');
+                const data = part.body && part.body.data;
+                if (data && mime === 'text/plain') {
+                    out.push(Buffer.from(String(data), 'base64').toString('utf8'));
+                } else if (data && mime === 'text/html' && !out.length) {
+                    out.push(Buffer.from(String(data), 'base64').toString('utf8')
+                        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+                        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+                        .replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' '));
+                }
+                for (const p of (part.parts || [])) walk(p, depth + 1);
+            };
+            walk(payload, 0);
+            return out.join('\n').slice(0, 20000);
+        };
+
+        const messages: any[] = [];
+        for (const id of ids) {
+            const mr = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/' + id
+                + '?format=full', { headers: auth });
+            if (!mr.ok) continue;
+            const mj: any = await mr.json().catch(() => null);
+            if (!mj) continue;
+            const hs = (mj.payload && mj.payload.headers) || [];
+            messages.push({
+                id: String(mj.id || id),
+                subject: header(hs, 'subject').slice(0, 300),
+                from: header(hs, 'from').slice(0, 200),
+                date: header(hs, 'date').slice(0, 100),
+                sent: mj.internalDate ? new Date(Number(mj.internalDate)).toISOString() : '',
+                text: textOf(mj.payload),
+            });
+        }
+        return res.json({ connected: true, query: q, count: messages.length, messages });
+    } catch (err: any) {
+        return res.status(500).json({ error: 'gmail_failed', error_description: String(err && err.message || err) });
+    }
+});
+
+
 app.post(['/oidc/token', '/api/oidc/token'], async (req: any, res: any) => {
     try {
         const { provider, code, code_verifier, redirect_uri } = req.body || {};
