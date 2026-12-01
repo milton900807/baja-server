@@ -12634,6 +12634,237 @@ app.post('/admin/subscriptions/remove', (req: any, res: any) => {
     }
 });
 
+// ---------------------------------------------------------------------------------------
+// GROUPS, AND THEY ARE GLOBAL.
+//
+// A group is a name, a list of people, and every project anybody has assigned to it.
+//
+// THE NAME IS THE IDENTITY AND IT CANNOT CLASH. One file per group, named by the slug of the
+// group's name, so the filesystem is the constraint: two groups cannot share a name because two
+// files cannot share a path.
+//
+// WHAT COUNTS AS THE SAME NAME: case, surrounding space, repeated space, and which separator was
+// used. "VRI", "vri" and " VRI " are one group; so are "Screening team", "Screening-team" and
+// "Screening  team", because every run of non-alphanumerics becomes one dash. Different letters
+// are a different group, so "V.R.I." slugs to v-r-i and is not the same as VRI -- deliberately:
+// collapsing punctuation away entirely would make "no-vri" and "novri" one group, which is a
+// surprise in the other direction. The display name is kept as first typed.
+//
+// WHY GLOBAL AT ALL. They were each person's own file in their own folder, so Jeff's "VRI" and
+// Sarah's "VRI" were two unrelated lists, and a project Sarah assigned to hers was invisible in
+// his. "The group should contain ALL projects that have been assigned to it" cannot be true of a
+// per-person address book page: it is one group or it is not.
+//
+// A PROJECT CARRIES ITS OWNER. A project lives in somebody's own folder and the path begins with
+// their encoded address, so a path alone does not say whose it is -- and once the group is shared
+// across people, whose it is becomes the thing somebody needs to know to open it.
+//
+// WHO MAY CHANGE ONE: anybody in it, or whoever made it. A group is a working list rather than a
+// possession, and a member who cannot add the project they are working on has a list that is
+// wrong until its owner gets round to it. Deleting is the exception -- only the creator -- since
+// a member removing a group removes it for everybody.
+//
+// THIS IS NOT A LOCK. The caller is whoever the request says it is, as everywhere else here, so
+// anybody who can reach the server can present any address. A group is a convenience for naming
+// people and gathering work, and the file-level check that actually guards a shared project is
+// /share-with and /collab/save reading the folder's own .share list.
+function groupsDir(): string { return path.join(configPath, 'groups'); }
+
+// The name reduced to the thing that has to be unique. Everything that is not a letter or a digit
+// becomes a single dash, so spacing and punctuation cannot make a second group with the same
+// name. Empty after that is not a name.
+function groupSlug(name: string): string {
+    return ('' + (name || '')).toLowerCase().replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '').slice(0, 48);
+}
+
+function groupFile(slug: string): string { return path.join(groupsDir(), slug + '.json'); }
+
+function readGroup(slug: string): any {
+    try {
+        const raw = fs.readFileSync(groupFile(slug), 'utf-8');
+        const d = JSON.parse(raw);
+        if (!d || !d.slug) return null;
+        return d;
+    } catch (e) { return null; }
+}
+
+function writeGroup(g: any): void {
+    const dir = groupsDir();
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    g.updated = new Date().toISOString();
+    fs.writeFileSync(groupFile(g.slug), JSON.stringify(g, null, 2), 'utf-8');
+}
+
+function allGroups(): any[] {
+    try {
+        const dir = groupsDir();
+        if (!fs.existsSync(dir)) return [];
+        return fs.readdirSync(dir)
+            .filter((f: string) => /\.json$/i.test(f))
+            .map((f: string) => readGroup(f.replace(/\.json$/i, '')))
+            .filter((g: any) => !!g)
+            .sort((a: any, b: any) => ('' + a.name).localeCompare('' + b.name));
+    } catch (e) { return []; }
+}
+
+const GROUP_MEMBERS_MAX = 200;
+const GROUP_PROJECTS_MAX = 200;
+
+function groupMay(g: any, who: string): boolean {
+    if (!g || !who) return false;
+    if (('' + (g.createdBy || '')).toLowerCase() === who) return true;
+    return (Array.isArray(g.members) ? g.members : [])
+        .map((m: any) => ('' + (m || '')).toLowerCase()).indexOf(who) >= 0;
+}
+
+// EVERY GROUP, NOT ONLY THE CALLER'S. The names are global, so somebody about to make one has to
+// be able to see that the name is taken -- a create that fails on a name they could not know was
+// in use is a create that looks broken. `mine` says whether they are in it, so a screen can show
+// their own first without asking a second question.
+app.get(['/groups', '/api/groups'], (req: any, res: any) => {
+    const who = callerEmail(req);
+    const rows = allGroups().map((g: any) => ({
+        slug: g.slug,
+        name: g.name,
+        members: Array.isArray(g.members) ? g.members : [],
+        projects: Array.isArray(g.projects) ? g.projects : [],
+        createdBy: g.createdBy || null,
+        created: g.created || null,
+        updated: g.updated || null,
+        mine: groupMay(g, who)
+    }));
+    res.json({ caller: who || null, groups: rows });
+});
+
+app.post(['/groups', '/api/groups'], (req: any, res: any) => {
+    const who = callerEmail(req);
+    if (!who) return res.status(400).json({ error: 'Nobody is signed in.' });
+    const name = ('' + ((req.body || {}).name || '')).trim().slice(0, 60);
+    const slug = groupSlug(name);
+    if (!slug) return res.status(400).json({ error: 'That is not a name.' });
+    const had = readGroup(slug);
+    // THE NAME IS TAKEN, AND BY WHOM. Group names are global, so this is an ordinary thing to
+    // run into rather than a fault, and the answer has to say enough for somebody to decide
+    // whether to join it or pick another name.
+    if (had) {
+        return res.status(409).json({
+            error: 'There is already a group called ' + had.name
+                + (had.createdBy ? ', made by ' + had.createdBy : '') + '.',
+            taken: true, slug: had.slug, name: had.name, createdBy: had.createdBy || null,
+            youAreIn: groupMay(had, who)
+        });
+    }
+    const now = new Date().toISOString();
+    const g = {
+        kind: 'group', v: 1, slug: slug, name: name,
+        createdBy: who, created: now, updated: now,
+        // The maker is in it. A group whose creator is not a member is one they cannot then
+        // add a project to, which reads as the create having half failed.
+        members: [who] as string[], projects: [] as any[]
+    };
+    writeGroup(g);
+    console.log('[groups] ' + who + ' created ' + slug);
+    return res.json({ status: 'created', group: g });
+});
+
+app.post(['/groups/members', '/api/groups/members'], (req: any, res: any) => {
+    const who = callerEmail(req);
+    const b = req.body || {};
+    const g = readGroup(groupSlug('' + (b.slug || b.name || '')));
+    if (!g) return res.status(404).json({ error: 'There is no group by that name.' });
+    if (!groupMay(g, who)) {
+        return res.status(403).json({ error: 'Only somebody in ' + g.name + ' can change it.' });
+    }
+    const email = ('' + (b.email || '')).trim().toLowerCase();
+    if (!email || email.indexOf('@') <= 0) {
+        return res.status(400).json({ error: 'That is not an email address.' });
+    }
+    if (!Array.isArray(g.members)) g.members = [];
+    const at = g.members.map((m: any) => ('' + m).toLowerCase()).indexOf(email);
+    if (b.remove) {
+        if (at < 0) return res.json({ status: 'not in it', group: g });
+        // THE LAST MEMBER STAYS. A group nobody is in is a name reserved against everybody with
+        // no way to get into it, and the name cannot be reused while the file is there.
+        if (g.members.length <= 1) {
+            return res.status(400).json({
+                error: 'That is the only person in ' + g.name
+                    + '. Add somebody else first, or delete the group.'
+            });
+        }
+        g.members.splice(at, 1);
+    } else {
+        if (at >= 0) return res.json({ status: 'already in it', group: g });
+        if (g.members.length >= GROUP_MEMBERS_MAX) {
+            return res.status(400).json({ error: g.name + ' is full.' });
+        }
+        g.members.push(email);
+    }
+    writeGroup(g);
+    return res.json({ status: b.remove ? 'removed' : 'added', group: g });
+});
+
+// ASSIGNING A PROJECT TO A GROUP, which is the thing a group is for. Recorded with WHOSE project
+// it is: the path begins with the owner's encoded address, which no other member can compute,
+// so without this the row names a file nobody else can reach.
+app.post(['/groups/projects', '/api/groups/projects'], (req: any, res: any) => {
+    const who = callerEmail(req);
+    const b = req.body || {};
+    const g = readGroup(groupSlug('' + (b.slug || b.name || '')));
+    if (!g) return res.status(404).json({ error: 'There is no group by that name.' });
+    if (!groupMay(g, who)) {
+        return res.status(403).json({ error: 'Only somebody in ' + g.name + ' can change it.' });
+    }
+    const pth = ('' + (b.path || '')).trim();
+    if (!pth) return res.status(400).json({ error: 'No project was named.' });
+    if (!Array.isArray(g.projects)) g.projects = [];
+    const at = g.projects.map((p: any) => '' + (p && p.path)).indexOf(pth);
+    if (b.remove) {
+        if (at < 0) return res.json({ status: 'not in it', group: g });
+        g.projects.splice(at, 1);
+    } else if (at >= 0) {
+        // Already there: keep the row, refresh the name, because a project gets renamed and the
+        // group should say what it is called now rather than what it was called when it was added.
+        if (b.projectName) g.projects[at].name = ('' + b.projectName).slice(0, 120);
+        writeGroup(g);
+        return res.json({ status: 'already in it', group: g });
+    } else {
+        if (g.projects.length >= GROUP_PROJECTS_MAX) {
+            return res.status(400).json({ error: g.name + ' holds as many projects as it can.' });
+        }
+        g.projects.push({
+            path: pth,
+            name: ('' + (b.projectName || '')).slice(0, 120),
+            owner: ('' + (b.owner || who || '')).toLowerCase(),
+            at: new Date().toISOString(),
+            by: who
+        });
+    }
+    writeGroup(g);
+    console.log('[groups] ' + who + ' ' + (b.remove ? 'took a project out of ' : 'put a project in ')
+        + g.slug);
+    return res.json({ status: b.remove ? 'removed' : 'added', group: g });
+});
+
+// ONLY WHOEVER MADE IT. A member removing a group removes it for everybody, and frees the name
+// for somebody else to take.
+app.post(['/groups/delete', '/api/groups/delete'], (req: any, res: any) => {
+    const who = callerEmail(req);
+    const b = req.body || {};
+    const slug = groupSlug('' + (b.slug || b.name || ''));
+    const g = readGroup(slug);
+    if (!g) return res.json({ status: 'gone' });
+    if (('' + (g.createdBy || '')).toLowerCase() !== who) {
+        return res.status(403).json({
+            error: g.name + ' was made by ' + (g.createdBy || 'somebody else')
+                + ', and only they can delete it. Anybody in it can leave it instead.'
+        });
+    }
+    try { fs.unlinkSync(groupFile(slug)); } catch (e) { }
+    console.log('[groups] ' + who + ' deleted ' + slug);
+    return res.json({ status: 'deleted', slug: slug });
+});
+
 app.post('/subscription', (req, res) => {
     try {
         const inputData = req.body;
