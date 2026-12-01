@@ -12281,6 +12281,192 @@ app.get('/gene-lookup', (req, res) => {
 
 
 // Endpoint to process subscription and write license for the user
+// ---- ADMINISTERING SUBSCRIPTIONS -------------------------------------------------------
+//
+// Adding and removing subscriptions, for one person or for a whole domain.
+//
+// THE GATE IS A VERIFIED SESSION, NOT A CLAIMED ADDRESS, and that is the only reason these
+// routes can exist at all. Everything else in this file identifies its caller with
+// claimedEmail(), which reads an address out of a header or a body field and checks nothing: for
+// telling two signed-in people apart that is fine, and for an endpoint that hands out paid
+// subscriptions it is a one-line curl away from anybody granting themselves anything.
+//
+// So adminEmail() uses sessionEmail() -- the HMAC the server itself minted and verifies -- and
+// nothing else. It FAILS CLOSED: no session, an expired one, or a signature that does not check
+// out all return '', and the route answers 403. A caller who merely says they are the admin gets
+// nowhere, which is the whole point.
+//
+// Two consequences worth knowing before deploying. These routes do nothing until sessions are
+// being minted, because before that sessionEmail() is always empty, so the session change and
+// this one go out together. And the admin list is addresses, not roles: one line to change, and
+// obvious in a diff, which beats a permissions table nobody can read.
+const SUBSCRIPTION_ADMINS: string[] = ('' + (process.env.BAJA_SUBSCRIPTION_ADMINS
+    || 'jeffmilto@gmail.com'))
+    .split(/[\s,;]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+
+function adminEmail(req: any): string {
+    const proved = sessionEmail(req);
+    if (!proved) return '';
+    return SUBSCRIPTION_ADMINS.indexOf(proved) >= 0 ? proved : '';
+}
+
+function subsRoot(): string { return path.join(configPath, 'subscriptions'); }
+
+// A domain or an address, cleaned the same way the rest of this file cleans them. Returns the
+// directory and the file, or null when it is neither.
+function subsTarget(raw: string): { domain: string; username: string; dir: string; file: string; whole: boolean } | null {
+    const t = ('' + (raw || '')).trim().toLowerCase();
+    if (!t) return null;
+    const at = t.indexOf('@');
+    // "violetresearch.org" and "@violetresearch.org" both mean the domain.
+    const whole = at < 0 || at === 0;
+    const domain = whole ? t.replace(/^@/, '') : t.slice(at + 1);
+    const username = whole ? '_domain' : t.slice(0, at);
+    if (!domain || domain.indexOf('.') <= 0 || !username) return null;
+    const safeDomain = domain.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const safeUser = username.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const dir = path.join(subsRoot(), safeDomain);
+    return { domain, username, dir, file: path.join(dir, safeUser + '.json'), whole };
+}
+
+// What is on disk for a domain: the domain-wide grant, if any, and everybody with a file of
+// their own. A stub with no subscriptionId is reported as what it is rather than as a
+// subscription, because that distinction is the one somebody is looking at this screen to see.
+app.get('/admin/subscriptions', (req: any, res: any) => {
+    const who = adminEmail(req);
+    if (!who) return res.status(403).json({ error: 'This needs a signed-in administrator.' });
+    try {
+        const raw = ('' + (req.query.domain || '')).trim().toLowerCase().replace(/^@/, '');
+        const root = subsRoot();
+        if (!fs.existsSync(root)) return res.json({ admin: who, domains: [], entries: [] });
+        const domains = fs.readdirSync(root, { withFileTypes: true })
+            .filter((d: any) => d.isDirectory()).map((d: any) => d.name).sort();
+        if (!raw) return res.json({ admin: who, domains, entries: [] });
+        const dir = path.join(root, raw.replace(/[^a-zA-Z0-9._-]/g, '_'));
+        const entries: any[] = [];
+        if (fs.existsSync(dir)) {
+            for (const f of fs.readdirSync(dir).filter((f: string) => /\.json$/i.test(f)).sort()) {
+                try {
+                    const d = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf-8'));
+                    const user = f.replace(/\.json$/i, '');
+                    entries.push({
+                        who: user === '_domain' ? ('everyone at ' + raw) : (user + '@' + raw),
+                        whole: user === '_domain',
+                        subscriptionId: d.subscriptionId || '',
+                        active: !!d.subscriptionId,
+                        excluded: !!d.excluded,
+                        expiresAt: d.expiresAt || '',
+                        expired: !!(d.expiresAt && new Date(d.expiresAt).getTime() < Date.now()),
+                        apps: (Array.isArray(d.licenses) ? d.licenses : [])
+                            .map((l: any) => ({ app: l.app, positions: l.positions || [] })),
+                        updatedAt: d.updatedAt || d.createdAt || ''
+                    });
+                } catch (e) { entries.push({ who: f, broken: true }); }
+            }
+        }
+        return res.json({ admin: who, domain: raw, domains, entries });
+    } catch (e: any) {
+        return res.status(500).json({ error: String((e && e.message) || e) });
+    }
+});
+
+// Grant, or change, one subscription. `who` is an address or a bare domain.
+app.post('/admin/subscriptions', (req: any, res: any) => {
+    const admin = adminEmail(req);
+    if (!admin) return res.status(403).json({ error: 'This needs a signed-in administrator.' });
+    try {
+        const b = req.body || {};
+        const t = subsTarget(b.who);
+        if (!t) return res.status(400).json({ error: 'Give an email address or a domain.' });
+        const subscriptionId = ('' + (b.subscriptionId || '')).trim();
+        if (!subscriptionId) return res.status(400).json({ error: 'A subscription needs an id.' });
+        const apps = (Array.isArray(b.apps) ? b.apps : [])
+            .map((a: any) => ({
+                app: ('' + ((a && a.app) || a || '')).trim(),
+                positions: Array.isArray(a && a.positions)
+                    ? a.positions.map((p: any) => ('' + p).trim()).filter(Boolean) : []
+            }))
+            .filter((a: any) => a.app);
+        const expiresAt = ('' + (b.expiresAt || '')).trim();
+        if (expiresAt && isNaN(new Date(expiresAt).getTime())) {
+            return res.status(400).json({ error: 'That expiry date could not be read.' });
+        }
+
+        if (!fs.existsSync(t.dir)) fs.mkdirSync(t.dir, { recursive: true });
+        let existing: any = null;
+        if (fs.existsSync(t.file)) {
+            try { existing = JSON.parse(fs.readFileSync(t.file, 'utf-8')); } catch (e) { existing = null; }
+        }
+        const nowIso = new Date().toISOString();
+        const out = {
+            email: t.whole ? ('_domain@' + t.domain) : (t.username + '@' + t.domain),
+            username: t.username,
+            domain: t.domain,
+            subscriptionId,
+            createdAt: (existing && existing.createdAt) || nowIso,
+            updatedAt: nowIso,
+            // Who granted it, which a file written by hand or by PayPal does not say. An
+            // unexplained subscription is the thing nobody can audit later.
+            grantedBy: admin,
+            expiresAt: expiresAt || undefined,
+            licenses: apps,
+            // Granting lifts an exclusion. Without this, somebody removed and then granted again
+            // would carry the flag and be refused the domain's grant for ever after -- invisible,
+            // because the file would look exactly like a subscription.
+            excluded: false
+        };
+        fs.writeFileSync(t.file, JSON.stringify(out, null, 2), 'utf-8');
+        console.log('[admin] ' + admin + ' granted ' + out.email + ' sub=' + subscriptionId
+            + ' apps=' + apps.map((a: any) => a.app).join(',') + (expiresAt ? ' until ' + expiresAt : ''));
+        return res.json({ status: 'saved', who: out.email, whole: t.whole, file: path.basename(t.file) });
+    } catch (e: any) {
+        return res.status(500).json({ error: String((e && e.message) || e) });
+    }
+});
+
+// Take one away. A domain-wide grant is DELETED, because leaving a file with no subscriptionId
+// would read as a grant that exists while granting nothing.
+//
+// A PERSON'S IS MARKED EXCLUDED, not merely emptied. An empty subscriptionId is what a STUB looks
+// like -- one is written automatically the first time anybody's subscription is read -- and a
+// stub must fall back to the domain, or a domain-wide grant would reach only the people who had
+// never signed in. So emptying a person's file would have taken nothing away from them wherever a
+// domain grant existed: the removal would have reported success and changed nothing, which is the
+// worst way for this particular route to be wrong. `excluded` is the state that means out.
+app.post('/admin/subscriptions/remove', (req: any, res: any) => {
+    const admin = adminEmail(req);
+    if (!admin) return res.status(403).json({ error: 'This needs a signed-in administrator.' });
+    try {
+        const t = subsTarget((req.body || {}).who);
+        if (!t) return res.status(400).json({ error: 'Give an email address or a domain.' });
+        if (!fs.existsSync(t.file)) return res.json({ status: 'already gone', who: (req.body || {}).who });
+        if (t.whole) {
+            fs.unlinkSync(t.file);
+            console.log('[admin] ' + admin + ' removed the domain subscription for ' + t.domain);
+            return res.json({ status: 'removed', who: 'everyone at ' + t.domain, whole: true });
+        }
+        let existing: any = {};
+        try { existing = JSON.parse(fs.readFileSync(t.file, 'utf-8')); } catch (e) { existing = {}; }
+        const out = {
+            ...existing,
+            email: t.username + '@' + t.domain,
+            username: t.username,
+            domain: t.domain,
+            subscriptionId: '',
+            licenses: [],
+            excluded: true,
+            updatedAt: new Date().toISOString(),
+            revokedBy: admin
+        };
+        delete out.expiresAt;
+        fs.writeFileSync(t.file, JSON.stringify(out, null, 2), 'utf-8');
+        console.log('[admin] ' + admin + ' removed the subscription for ' + out.email);
+        return res.json({ status: 'removed', who: out.email, whole: false });
+    } catch (e: any) {
+        return res.status(500).json({ error: String((e && e.message) || e) });
+    }
+});
+
 app.post('/subscription', (req, res) => {
     try {
         const inputData = req.body;

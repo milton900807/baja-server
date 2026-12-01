@@ -14,6 +14,12 @@ interface SubscriptionFile {
     createdAt?: string;
     expiresAt?: string;
     licenses?: SubscriptionLicense[];
+    // THIS PERSON IS OUT, whatever the domain says. Needed because a personal file with an empty
+    // subscriptionId is a STUB -- written automatically the first time anybody's subscription is
+    // read -- and a stub has to fall back to the domain, or a domain-wide grant would reach only
+    // the people who had never signed in. So "no subscription" and "excluded from the domain's"
+    // cannot be the same state, and removing one person's subscription sets this.
+    excluded?: boolean;
 }
 
 export type CoreStatus = 'inactive' | 'active' | 'ptx_active';
@@ -106,15 +112,58 @@ export function loadSubscriptionForUser(
 
     const subscriptionsRoot = path.join(configPath, 'subscriptions');
     const domainDir = path.join(subscriptionsRoot, sanitizedDomain);
+
+    // A WHOLE DOMAIN AT ONCE: subscriptions/<domain>/_domain.json
+    //
+    // The lookup was strictly <domain>/<username>.json, so "everybody at violetresearch.org has a
+    // subscription" meant one file per person -- and a person who signed in for the first time
+    // tomorrow had none, however many had been written yesterday. There was no way to say it
+    // about a domain, only about a list of people who happened to be in it.
+    //
+    // A personal file still wins: this is a FALLBACK, consulted when there is no personal file
+    // or when the one there is a stub with no subscriptionId. So an individual arrangement, or a
+    // revocation written as an empty licenses list with a real subscriptionId, still overrides
+    // the domain. The username is substituted in, so the result still names the person.
+    //
+    // _domain is not a legal local part before the @ in practice and sanitizeForDir keeps it
+    // intact, so it cannot collide with somebody's username.
+    const domainFile = path.join(domainDir, '_domain.json');
     const filePath = path.join(domainDir, `${username}.json`);
 
+    const domainWide = (excluded?: boolean): { filePath: string; data: SubscriptionFile } | null => {
+        if (excluded) return null;
+        try {
+            if (!fs.existsSync(domainFile)) return null;
+            const raw = fs.readFileSync(domainFile, 'utf-8');
+            const d = JSON.parse(raw) as SubscriptionFile;
+            if (!d || !d.subscriptionId) return null;
+            return {
+                filePath: domainFile,
+                data: { ...d, email, username, domain }
+            };
+        } catch (err) {
+            console.error('Error reading domain subscription', domainFile, err);
+            return null;
+        }
+    };
+
     if (!fs.existsSync(filePath)) {
+        // The domain's own subscription, before falling back to a stub that says nobody has one.
+        const dw = domainWide();
+        if (dw) return dw;
         // Auto-create a default subscription file for this user.
         return createDefaultSubscriptionForUser(email, configPath);
     }
 
     const raw = fs.readFileSync(filePath, 'utf-8');
     const data: SubscriptionFile = JSON.parse(raw);
+    // A personal file that is only a stub -- written by the line above on some earlier read, and
+    // carrying no subscriptionId -- is not an answer. It was the whole reason a domain-wide grant
+    // appeared to do nothing for anybody who had ever signed in before it was written.
+    if (!data || !data.subscriptionId) {
+        const dw = domainWide(!!(data && data.excluded));
+        if (dw) return dw;
+    }
     return { filePath, data };
 }
 
