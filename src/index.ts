@@ -164,7 +164,19 @@ function sessionKey(): Buffer {
     const fromEnv = ('' + (process.env.BAJA_SESSION_SECRET || '')).trim();
     if (fromEnv) { __sessionKey = Buffer.from(fromEnv, 'utf8'); return __sessionKey; }
     try {
-        const keyFile = path.join(path.dirname(path.resolve(userData)), '.baja-session-key');
+        // require('path') AND __dirname, NOT THE MODULE'S OWN path AND userData. In the
+        // compiled dist/index.js there is no bare `path` -- TypeScript emits
+        // const path_1 = __importDefault(require("path")) -- so a patch that wrote
+        // path.join here threw ReferenceError on the first line of this function, every
+        // call. It is caught, and the fallback is a per-process key: sessions worked and
+        // looked normal, and every restart silently invalidated all of them.
+        //
+        // These two exist in the compiled module and in this file alike, so one line is
+        // correct in both and there is no emitted identifier to guess at. __dirname is
+        // dist/ at runtime either way, so the key lands beside the server rather than in
+        // the directory a deploy replaces.
+        const keyFile = ('' + (process.env.BAJA_SESSION_KEY_FILE || '')).trim()
+            || require('path').join(__dirname, '..', '.baja-session-key');
         if (fs.existsSync(keyFile)) {
             const raw = ('' + fs.readFileSync(keyFile, 'utf8')).trim();
             if (raw.length >= 32) { __sessionKey = Buffer.from(raw, 'utf8'); return __sessionKey; }
