@@ -122,6 +122,126 @@ function accessRules() {
     return __accessCache;
 }
 
+// ---------------------------------------------------------------------------------------
+// WHO IS CALLING.
+//
+// Until now: nobody knew. Every endpoint takes the address out of the request and believes
+// it, which is what claimedEmail below does and what its name says. /save-user-data picks
+// which account's folder to write into from req.body.user, so anyone willing to edit a
+// request can read or write in any account's files. That is a documented posture, not an
+// oversight -- the installer that patches these routes onto the deployed box says so in as
+// many words -- but it means any permission system built on top of it is a lock fitted to an
+// open door: a group member list checked against a self-declared identity grants nothing that
+// was not already there.
+//
+// THE ONE MOMENT THE ADDRESS IS TRUSTWORTHY is the token exchange. /oidc/token sends the
+// authorization code and this server's client secret to the provider's own token endpoint
+// over TLS, and the id_token comes back in that response. The email in it is from Google or
+// Apple, not from whoever is holding the browser. So it is verified ONCE there, by where it
+// came from, and from then on it is carried in a token THIS server signs. No JWKS fetch, no
+// per-provider signature check, and no new dependency -- which matters, because the deployed
+// server is patched as a compiled file and the patch mechanism cannot install a package.
+//
+// A BEARER TOKEN RATHER THAN A COOKIE. A cookie would be the better place for it -- HttpOnly
+// keeps it away from script -- but CORS here is origin '*' with credentials true, which
+// browsers refuse for credentialed requests, and the API is configured on a different origin
+// from the app. The cookie would never be sent. Authorization is already an allowed header,
+// so the token travels there. It is no more exposed than the id_token the client already
+// keeps in localStorage.
+//
+// NOTHING IS ENFORCED YET. This round mints the token, verifies it, and writes a line in the
+// log whenever a verified session disagrees with the address a request claims. Authorization
+// still goes by the claim, exactly as it did, so no client can be locked out by a token it is
+// not yet sending. Enforcement is the next change, once those lines have gone quiet.
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+// The signing key. From the environment when it is set; otherwise generated once and kept in
+// a file, because a key that changed on every restart would sign everybody out on every
+// deploy -- which would read as the session system being broken rather than as a restart.
+let __sessionKey: Buffer | null = null;
+function sessionKey(): Buffer {
+    if (__sessionKey) return __sessionKey;
+    const fromEnv = ('' + (process.env.BAJA_SESSION_SECRET || '')).trim();
+    if (fromEnv) { __sessionKey = Buffer.from(fromEnv, 'utf8'); return __sessionKey; }
+    try {
+        const keyFile = path.join(path.dirname(path.resolve(userData)), '.baja-session-key');
+        if (fs.existsSync(keyFile)) {
+            const raw = ('' + fs.readFileSync(keyFile, 'utf8')).trim();
+            if (raw.length >= 32) { __sessionKey = Buffer.from(raw, 'utf8'); return __sessionKey; }
+        }
+        const made = require('crypto').randomBytes(48).toString('base64url');
+        fs.writeFileSync(keyFile, made, { mode: 0o600 });
+        try { fs.chmodSync(keyFile, 0o600); } catch { }
+        console.log('[session] generated a signing key at ' + keyFile
+            + ' (set BAJA_SESSION_SECRET to control it)');
+        __sessionKey = Buffer.from(made, 'utf8');
+        return __sessionKey;
+    } catch (e) {
+        // A key that cannot be persisted is still better than no sessions at all; it just
+        // means a restart ends them. Said out loud rather than discovered later.
+        console.warn('[session] could not persist a signing key, using a per-process one: ' + e);
+        __sessionKey = require('crypto').randomBytes(48);
+        return __sessionKey;
+    }
+}
+
+function sessionSign(body: string): string {
+    return require('crypto').createHmac('sha256', sessionKey()).update(body).digest('base64url');
+}
+
+// email -> "<payload>.<signature>"
+function mintSession(email: string): string {
+    const who = ('' + (email || '')).trim().toLowerCase();
+    if (who.indexOf('@') <= 0) return '';
+    const now = Date.now();
+    const payload = Buffer.from(JSON.stringify({ e: who, iat: now, exp: now + SESSION_TTL_MS }), 'utf8')
+        .toString('base64url');
+    return payload + '.' + sessionSign(payload);
+}
+
+// The address a request has PROVED, or '' when it has proved nothing. Compared in constant
+// time: a signature check that returns early on the first wrong byte tells an attacker how
+// much of a guess was right.
+function sessionEmail(req: any): string {
+    try {
+        const raw = ('' + ((req.headers && (req.headers.authorization || req.headers['x-baja-session'])) || '')).trim();
+        const tok = raw.replace(/^Bearer\s+/i, '').trim();
+        if (!tok || tok.indexOf('.') <= 0) return '';
+        const [payload, sig] = tok.split('.');
+        if (!payload || !sig) return '';
+        const want = Buffer.from(sessionSign(payload), 'utf8');
+        const got = Buffer.from(sig, 'utf8');
+        if (want.length !== got.length) return '';
+        if (!require('crypto').timingSafeEqual(want, got)) return '';
+        const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+        if (!claims || !claims.e) return '';
+        if (!(+claims.exp > Date.now())) return '';
+        const who = ('' + claims.e).trim().toLowerCase();
+        return who.indexOf('@') > 0 ? who : '';
+    } catch { return ''; }
+}
+
+// What every endpoint should ask once this is enforced: the proved address, falling back to
+// the claimed one while the rollout is still watching rather than refusing.
+function callerEmail(req: any): string {
+    return sessionEmail(req) || claimedEmail(req);
+}
+
+// Is the session system actually working for this caller? Used to check a deploy without
+// reading logs, and by the client to tell a signed-in-and-proved session from a merely
+// signed-in one.
+app.get(['/session/whoami', '/api/session/whoami'], (req: any, res: any) => {
+    const proved = sessionEmail(req);
+    const claimed = claimedEmail(req);
+    res.json({
+        proved: proved || null,
+        claimed: claimed || null,
+        verified: !!proved,
+        agrees: !!proved && !!claimed && proved === claimed,
+        enforcing: false,
+    });
+});
+
 // The address a request claims. Every endpoint spells it differently, which is why this
 // looks in all of them rather than at one field.
 function claimedEmail(req: any): string {
@@ -147,6 +267,18 @@ function clearForcedSignOut(email: string) {
 
 app.use((req: any, res: any, next: any) => {
     const who = claimedEmail(req);
+    // WATCHING BEFORE ENFORCING. A request that carries a proved session AND claims a
+    // different address is either a bug in a client or somebody editing requests, and there is
+    // no way to tell which from here. Until these lines stop appearing, nothing is refused on
+    // account of them: turning this into a 403 today would lock out every client that has not
+    // started sending the token yet, which is all of them until the frontend ships.
+    try {
+        const proved = sessionEmail(req);
+        if (proved && who && proved !== who) {
+            console.warn('[session] claim does not match the session: claimed=' + who
+                + ' proved=' + proved + ' ' + req.method + ' ' + req.path);
+        }
+    } catch { }
     if (!who) return next();                       // unidentified: nothing to match on
     const rules = accessRules();
     const b = rules.blocked[who];
@@ -179,7 +311,11 @@ const allowedOrigins = [
 app.use(cors({
     origin: '*',
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'x-user-id'],
+    // x-baja-session carries the token this server signed at the token exchange. It has a
+    // header of its own because Authorization is already in use on GET requests for the
+    // Microsoft access token, and a custom request header has to be allowed here or the
+    // browser's preflight refuses it before the request is ever made.
+    allowedHeaders: ['Content-Type', 'Authorization', 'x-user-id', 'x-baja-session'],
     credentials: true, // only if you use cookies; fine to keep true otherwise
     optionsSuccessStatus: 204,
 }));
@@ -2564,7 +2700,7 @@ const io = new Server(server, {
     cors: {
         origin: "*", // your frontend URL
         methods: ["GET", "POST"],
-        allowedHeaders: ['Content-Type', 'Authorization', 'x-user-id'],
+        allowedHeaders: ['Content-Type', 'Authorization', 'x-user-id', 'x-baja-session'],
         exposedHeaders: ['Content-Type', 'Authorization', 'x-user-id'],
         // Access-Control-Allow-Headers: Content-Type, Authorization, x-user-id
         credentials: true,
@@ -3637,6 +3773,18 @@ app.post(['/oidc/token', '/api/oidc/token'], async (req: any, res: any) => {
             // A BLOCKED account is deliberately not cleared: signing in again must not
             // lift a suspension.
             if (who) clearForcedSignOut(who);
+            // THE SESSION IS MINTED HERE AND NOWHERE ELSE, because this is the only point in
+            // the application where the address came from the provider rather than from the
+            // client. `who` was read out of an id_token this server received directly from
+            // p.tokenUrl in exchange for the code and the client secret.
+            //
+            // A provider that issues no id_token (GitHub, Facebook) leaves `who` empty and
+            // mints nothing: those sign-ins carry on exactly as before, unproved, and the
+            // whoami route reports them as such rather than pretending.
+            if (who && who.indexOf('@') > 0) {
+                const t = mintSession(who);
+                if (t) json.baja_session = t;
+            }
         } catch { }
         return res.json(json);
     } catch (e: any) {
