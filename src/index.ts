@@ -12385,18 +12385,40 @@ function adminRows(): any[] {
 }
 
 function adminEmail(req: any): string {
+    // THE LIST IN config/admins.json DECIDES, AND A SESSION IS USED WHERE THERE IS ONE.
+    //
+    // This read sessionEmail() alone and failed closed, which is the stronger gate and is why
+    // these screens could not be opened at all while the session system was quietly broken.
+    //
+    // It now prefers the proved address and falls back to the claimed one, as every other
+    // endpoint here has always done. SO THIS IS NOT A LOCK: the claim is a header or a query
+    // parameter, anybody who can reach the server can send any address, and knowing an address
+    // that is in the file is the whole of it. Asked for deliberately; written down here so it is
+    // not rediscovered as a surprise, and logged below whenever a claim rather than a session is
+    // what let somebody in, so the log says which of the two it was.
     const proved = sessionEmail(req);
-    if (!proved) return '';
-    return loadAdmins().indexOf(proved) >= 0 ? proved : '';
+    const who = proved || claimedEmail(req);
+    if (!who) return '';
+    if (loadAdmins().indexOf(who) < 0) return '';
+    if (!proved) {
+        console.warn('[admin] ' + who + ' acted as an administrator on a CLAIMED address, with no'
+            + ' verified session: anybody can send this address. ' + (req?.method || '?')
+            + ' ' + (req?.originalUrl || req?.url || '?'));
+    }
+    return who;
 }
 
 // Is the caller an administrator? Answered for any signed-in caller, because the home page asks
 // it to decide whether to draw the door -- and a "no" is not a secret.
 app.get('/admin/whoami', (req: any, res: any) => {
+    // The same question adminEmail answers, so the home page draws the door exactly when the
+    // screens behind it will open -- it decided on `proved` alone, so no session meant no tile.
     const proved = sessionEmail(req);
+    const who = proved || claimedEmail(req);
     res.json({
-        admin: !!(proved && loadAdmins().indexOf(proved) >= 0),
+        admin: !!(who && loadAdmins().indexOf(who) >= 0),
         proved: proved || null,
+        claimed: claimedEmail(req) || null,
         // So a screen can tell "you are not an administrator" from "this deployment is not
         // minting sessions yet", which call for completely different answers.
         verified: !!proved
