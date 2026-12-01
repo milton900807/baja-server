@@ -12300,15 +12300,148 @@ app.get('/gene-lookup', (req, res) => {
 // being minted, because before that sessionEmail() is always empty, so the session change and
 // this one go out together. And the admin list is addresses, not roles: one line to change, and
 // obvious in a diff, which beats a permissions table nobody can read.
-const SUBSCRIPTION_ADMINS: string[] = ('' + (process.env.BAJA_SUBSCRIPTION_ADMINS
-    || 'jeffmilto@gmail.com'))
-    .split(/[\s,;]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+// WHO THE ADMINISTRATORS ARE: config/admins.json, a list the administrators themselves keep.
+//
+// THE FIRST ONE IS SEEDED, NEVER CLAIMED. When the file does not exist it is written with the
+// founder's address -- from BAJA_FIRST_ADMIN, defaulting to jeffmilto@gmail.com -- and never with
+// whoever happened to ask first. An endpoint that made its caller an administrator because there
+// were none yet is a land grab waiting for the first person to find it.
+//
+// ONE ROLE, AND IT INCLUDES APPOINTING. Anybody on this list can add and remove subscriptions AND
+// add and remove administrators, which means anybody added here can remove whoever added them.
+// That is a real consequence and the screen says it in those words rather than leaving it to be
+// discovered. A second, lesser role would be the obvious refinement; it is not worth inventing
+// before somebody wants it.
+//
+// THE LAST ONE CANNOT BE REMOVED. An empty list is a system nobody can administer, recoverable
+// only by somebody with a shell on the box -- so the route refuses rather than allowing it. If
+// the file ever ends up without you in it, deleting it re-seeds the founder, which is the
+// documented way back.
+const FIRST_ADMIN: string = ('' + (process.env.BAJA_FIRST_ADMIN || 'jeffmilto@gmail.com'))
+    .trim().toLowerCase();
+
+function adminsFile(): string { return path.join(configPath, 'admins.json'); }
+
+function loadAdmins(): string[] {
+    const f = adminsFile();
+    try {
+        if (fs.existsSync(f)) {
+            const d = JSON.parse(fs.readFileSync(f, 'utf-8'));
+            const list = (Array.isArray(d) ? d : (d && d.admins) || [])
+                .map((x: any) => ('' + ((x && x.email) || x || '')).trim().toLowerCase())
+                .filter((x: string) => x.indexOf('@') > 0);
+            // A file emptied by hand is not a reason to let everybody in, nor to lock everybody
+            // out: fall back to the founder, which is the same answer as a missing file.
+            if (list.length) return Array.from(new Set(list));
+        }
+    } catch (e) {
+        console.error('[admin] admins.json could not be read, falling back to the founder:', e);
+    }
+    try {
+        if (!fs.existsSync(configPath)) fs.mkdirSync(configPath, { recursive: true });
+        fs.writeFileSync(f, JSON.stringify({
+            admins: [{ email: FIRST_ADMIN, addedBy: 'seed', addedAt: new Date().toISOString() }]
+        }, null, 2), 'utf-8');
+        console.log('[admin] seeded ' + f + ' with ' + FIRST_ADMIN);
+    } catch (e) {
+        console.error('[admin] could not write admins.json:', e);
+    }
+    return [FIRST_ADMIN];
+}
+
+function saveAdmins(rows: any[]): void {
+    const f = adminsFile();
+    if (!fs.existsSync(configPath)) fs.mkdirSync(configPath, { recursive: true });
+    fs.writeFileSync(f, JSON.stringify({ admins: rows }, null, 2), 'utf-8');
+}
+
+function adminRows(): any[] {
+    try {
+        const d = JSON.parse(fs.readFileSync(adminsFile(), 'utf-8'));
+        const rows = (Array.isArray(d) ? d : (d && d.admins) || [])
+            .map((x: any) => (typeof x === 'string'
+                ? { email: x.trim().toLowerCase() }
+                : { ...x, email: ('' + ((x && x.email) || '')).trim().toLowerCase() }))
+            .filter((x: any) => x.email.indexOf('@') > 0);
+        if (rows.length) return rows;
+    } catch (e) { }
+    loadAdmins();
+    try {
+        const d = JSON.parse(fs.readFileSync(adminsFile(), 'utf-8'));
+        return (d && d.admins) || [];
+    } catch (e) { return [{ email: FIRST_ADMIN }]; }
+}
 
 function adminEmail(req: any): string {
     const proved = sessionEmail(req);
     if (!proved) return '';
-    return SUBSCRIPTION_ADMINS.indexOf(proved) >= 0 ? proved : '';
+    return loadAdmins().indexOf(proved) >= 0 ? proved : '';
 }
+
+// Is the caller an administrator? Answered for any signed-in caller, because the home page asks
+// it to decide whether to draw the door -- and a "no" is not a secret.
+app.get('/admin/whoami', (req: any, res: any) => {
+    const proved = sessionEmail(req);
+    res.json({
+        admin: !!(proved && loadAdmins().indexOf(proved) >= 0),
+        proved: proved || null,
+        // So a screen can tell "you are not an administrator" from "this deployment is not
+        // minting sessions yet", which call for completely different answers.
+        verified: !!proved
+    });
+});
+
+app.get('/admin/admins', (req: any, res: any) => {
+    const who = adminEmail(req);
+    if (!who) return res.status(403).json({ error: 'This needs a signed-in administrator.' });
+    return res.json({ admin: who, admins: adminRows() });
+});
+
+app.post('/admin/admins', (req: any, res: any) => {
+    const who = adminEmail(req);
+    if (!who) return res.status(403).json({ error: 'This needs a signed-in administrator.' });
+    try {
+        const add = ('' + ((req.body || {}).email || '')).trim().toLowerCase();
+        if (add.indexOf('@') <= 0) return res.status(400).json({ error: 'That is not an email address.' });
+        const rows = adminRows();
+        if (rows.some((r: any) => r.email === add)) {
+            return res.json({ status: 'already an administrator', email: add, admins: rows });
+        }
+        rows.push({ email: add, addedBy: who, addedAt: new Date().toISOString() });
+        saveAdmins(rows);
+        console.log('[admin] ' + who + ' made ' + add + ' an administrator');
+        return res.json({ status: 'added', email: add, admins: rows });
+    } catch (e: any) {
+        return res.status(500).json({ error: String((e && e.message) || e) });
+    }
+});
+
+app.post('/admin/admins/remove', (req: any, res: any) => {
+    const who = adminEmail(req);
+    if (!who) return res.status(403).json({ error: 'This needs a signed-in administrator.' });
+    try {
+        const drop = ('' + ((req.body || {}).email || '')).trim().toLowerCase();
+        const rows = adminRows();
+        if (!rows.some((r: any) => r.email === drop)) {
+            return res.json({ status: 'not an administrator', email: drop, admins: rows });
+        }
+        // THE LAST ONE STAYS. An empty list is a system nobody can administer, and the way back
+        // is a shell on the server.
+        if (rows.length <= 1) {
+            return res.status(400).json({
+                error: 'That is the only administrator. Add another one first, '
+                    + 'or there would be nobody who could add one.'
+            });
+        }
+        const left = rows.filter((r: any) => r.email !== drop);
+        saveAdmins(left);
+        console.log('[admin] ' + who + ' removed ' + drop + ' as an administrator'
+            + (drop === who ? ' (themselves)' : ''));
+        return res.json({ status: 'removed', email: drop, self: drop === who, admins: left });
+    } catch (e: any) {
+        return res.status(500).json({ error: String((e && e.message) || e) });
+    }
+});
 
 function subsRoot(): string { return path.join(configPath, 'subscriptions'); }
 
