@@ -7982,6 +7982,32 @@ async function subscriptionSource(email: string): Promise<{ allowed: boolean; vi
     const key = ('' + (email || '')).trim().toLowerCase();
     if (!key || key.indexOf('@') < 0) return { allowed: false, via: 'none', detail: 'no-email' };
 
+    // A SUBSCRIPTION WRITTEN BY AN ADMINISTRATOR, INCLUDING ONE FOR A WHOLE DOMAIN.
+    //
+    // ASKED FIRST, AND BEFORE THE CACHE. There were two notions of "subscribed" here and only one
+    // was ever asked in this function. determineLicenseStatus reads
+    // config/subscriptions/<domain>/<user>.json, and _domain.json beside it, and answers whether
+    // somebody may use a given app; this asked Stripe and the comped list and nothing else. So a
+    // domain-wide grant made on the administration screen licensed the apps and left the FREE
+    // PLAN badge and both counters exactly as they were, because /free-quota comes through here.
+    // Somebody granting a subscription and watching nothing happen had no way to tell which of
+    // the two they had been talking to.
+    //
+    // Before the cache because an administrator granting one is watching the screen: a grant that
+    // takes effect when a cache entry expires reads as a grant that did not work. Reading two
+    // small files costs less than the Stripe call this often saves.
+    //
+    // READ-ONLY -- no stub is written, because this runs on every page load -- and reported as
+    // via 'file', because saying 'stripe' for something an operator wrote by hand is the kind of
+    // wrong attribution that makes a revenue report overstate revenue.
+    try {
+        const onFile = fileEntitlement(key, configPath);
+        if (onFile.active) return { allowed: true, via: 'file', detail: onFile.detail };
+    } catch (e) {
+        // A file that cannot be read is not a reason to refuse somebody Stripe would entitle.
+        console.error('[subscription] could not read the subscription files for', key, e);
+    }
+
     const hit = __subCache.get(key);
     if (hit && (Date.now() - hit.at) < SUB_CACHE_MS) {
         return { allowed: hit.active, via: 'stripe', detail: 'cached' };
@@ -13034,7 +13060,7 @@ app.post('/subscription', (req, res) => {
     }
 });
 
-import { determineLicenseStatus, LicenseCheckResult } from './license-status';
+import { determineLicenseStatus, LicenseCheckResult, fileEntitlement } from './license-status';
 import { findPriceFor } from './pricing';
 
 
