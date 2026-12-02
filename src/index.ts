@@ -4535,15 +4535,69 @@ function collabCanonicalPath(rawPath: any, user: string): string {
     c = (key + c).replace(/\/+/g, '/');
     return c;
 }
-// Owner of the path, or someone the folder's .share names (or a public folder).
+// A PROJECT IN A GROUP IS REACHABLE BY THE PEOPLE IN THAT GROUP.
+//
+// Sharing with a group writes each member into the folder's .share, which works for the members
+// who were in the group AT THE TIME. Adding somebody afterwards writes the group file and
+// nothing else, so a person named in a group still could not open the projects assigned to it:
+// the group said they were a member and every file said they were a stranger.
+//
+// ASKED OF THE GROUP RATHER THAN COPIED INTO THE FILES. Writing the new member into every
+// project's .share would work once and then drift -- removing them from the group would leave
+// the grants behind, and a project added later would miss them again -- so the group file is
+// consulted directly and stays the single answer to who is in it. It also fixes the projects
+// already assigned without a migration.
+//
+// NARROW ON PURPOSE. This grants nothing except the project folders a group explicitly lists,
+// and only to the addresses that group explicitly names. It is not a domain rule and not a
+// wildcard: a group containing jeff@violetresearch.org does not admit anybody else at that
+// domain, and a project nobody assigned to a group is not reachable through one.
+function groupGrantsAccess(canon: string, user: string): boolean {
+    if (!canon || !user) return false;
+    const who = ('' + user).trim().toLowerCase();
+    if (!who) return false;
+    // Both sides normalised the same way before any comparison: a path that differs only by a
+    // leading slash or a doubled separator is the same path, and a check that says otherwise
+    // fails open for nobody but closed for somebody who should be let in.
+    const norm = (x: string) => ('' + (x || '')).replace(/\\/g, '/').replace(/\/+/g, '/')
+        .replace(/^\//, '').replace(/\/$/, '').toLowerCase();
+    const target = norm(canon);
+    if (!target) return false;
+    try {
+        for (const g of allGroups()) {
+            const members = (Array.isArray(g.members) ? g.members : [])
+                .map((m: any) => ('' + (m || '')).trim().toLowerCase());
+            if (members.indexOf(who) < 0) continue;
+            for (const pr of (Array.isArray(g.projects) ? g.projects : [])) {
+                const raw = norm(pr && pr.path);
+                if (!raw) continue;
+                // The project is a .project FILE; what the group opens is the folder it sits
+                // in, which is where the design and the workbook are. Compared at a path
+                // boundary, so "SPTLC2" never matches "SPTLC2-archive".
+                const dir = raw.replace(/\/[^/]*$/, '');
+                if (!dir) continue;
+                if (target === raw || target === dir || target.indexOf(dir + '/') === 0) return true;
+            }
+        }
+    } catch (e) { /* a group that cannot be read grants nothing */ }
+    return false;
+}
+
+// Owner of the path, or someone the folder's .share names (or a public folder), or somebody in a
+// group the project is assigned to.
 function collabUserMayAccess(canon: string, user: string): boolean {
     if (!canon || !user) return false;
     try {
         if (canon.indexOf(encodeEmail(user)) >= 0) return true;
         const f = path.join(path.dirname(canon), '.share');
-        if (!fs.existsSync(f)) return false;
-        const lines = fs.readFileSync(f, 'utf-8').split('\n').map((l: string) => l.trim()).filter(Boolean);
-        return lines.includes('/public') || lines.includes(user) || lines.map((l: string) => l.toLowerCase()).includes(user.toLowerCase());
+        if (fs.existsSync(f)) {
+            const lines = fs.readFileSync(f, 'utf-8').split('\n').map((l: string) => l.trim()).filter(Boolean);
+            if (lines.includes('/public') || lines.includes(user)
+                || lines.map((l: string) => l.toLowerCase()).includes(user.toLowerCase())) return true;
+        }
+        // Checked last, and only once the cheaper answers have said no: reading the groups is a
+        // directory listing and this runs on every access.
+        return groupGrantsAccess(canon, user);
     } catch { return false; }
 }
 // A recipient of a view-only share of this document: reads, but nothing is written or
