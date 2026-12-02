@@ -3881,6 +3881,37 @@ app.get(['/stripe/subscription-status', '/api/stripe/subscription-status'], asyn
     try {
         const email = String(req.query.email || '').trim();
         if (!email) return res.status(400).json({ error: 'missing_email' });
+
+        // A SUBSCRIPTION WRITTEN BY AN ADMINISTRATOR COUNTS HERE TOO, INCLUDING A WHOLE DOMAIN.
+        //
+        // This route is what the AI credit meter asks (py/ion-lib/claude_usage.py calls it per
+        // user and caches the answer for a minute), and it asked Stripe and the comped list and
+        // nothing else. subscriptionSource was taught about the licence files under
+        // config/subscriptions and this was not, so a domain-wide grant licensed the apps and
+        // left the credit meter exactly as it was: everybody at the domain kept hitting "you
+        // have used the $10 of AI credits that come with the free plan", with a subscription
+        // sitting on file the whole time. Two notions of subscribed, one of them asked here.
+        //
+        // Asked FIRST, before the Stripe call: an administrator who has just granted one is
+        // watching the screen, and reading two small files costs less than the call it saves.
+        // Reported as via 'file' and status 'granted' rather than as a payment, because saying
+        // 'active' for something an operator wrote by hand is the wrong attribution that makes
+        // a revenue report overstate revenue.
+        try {
+            const onFile = fileEntitlement(email.trim().toLowerCase(), configPath);
+            if (onFile.active) {
+                __logSubscriptionCheck('file', email, true, 'via=file ' + onFile.detail);
+                return res.json({
+                    active: true, status: 'granted', via: 'file', detail: onFile.detail,
+                    currentPeriodEnd: null, customerId: null, customers: 0,
+                });
+            }
+        } catch (e) {
+            // A file that cannot be read is not a reason to refuse somebody Stripe would
+            // entitle, so this falls through to the question below rather than answering no.
+            console.error('[subscription] could not read the subscription files for', email, e);
+        }
+
         // The SAME entitlement rule the gates use. This route and subscriptionSource each
         // used to work it out for themselves, and only this one knew about the early-access
         // one-time purchase -- so the app said subscribed and the credit gate said no, about
