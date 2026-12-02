@@ -4592,7 +4592,11 @@ function collabUserMayAccess(canon: string, user: string): boolean {
         const f = path.join(path.dirname(canon), '.share');
         if (fs.existsSync(f)) {
             const lines = fs.readFileSync(f, 'utf-8').split('\n').map((l: string) => l.trim()).filter(Boolean);
-            if (lines.includes('/public') || lines.includes(user)
+            // BOTH SPELLINGS OF PUBLIC. The routes that used to decide for themselves did not
+            // agree on this: two looked for '/public' and two for 'public', so the same folder
+            // was public to some of them and not others. Accepting both here is what lets those
+            // routes ask this question without any of them losing something it allowed before.
+            if (lines.includes('/public') || lines.includes('public') || lines.includes(user)
                 || lines.map((l: string) => l.toLowerCase()).includes(user.toLowerCase())) return true;
         }
         // Checked last, and only once the cheaper answers have said no: reading the groups is a
@@ -6295,36 +6299,21 @@ app.post('/load-file', async (req, res) => {
             c = c.replace('/user/', '/' + puser + '/');
         }
         c = c.replace(/\/+/g, '/');
-        const sessionuser = encodeEmail(userId.toString());
-        if (c.indexOf(sessionuser) < 0) {
-            try {
-                const path = require('path');
-                const dir = path.dirname(c);
-                const shareFilePath = path.join(dir, '.share');
-                if (fs.existsSync(shareFilePath)) {
-                    const shareData = fs.readFileSync(shareFilePath, 'utf-8');
-
-                    const lines = shareData.split('\n').map((line: string) => line.trim());
-                    const isPublic = lines.includes('/public');
-                    const isSharedWithUser = lines.includes(userId);
-
-                    if (!isPublic && !isSharedWithUser) {
-                        return res.json({
-                            msg: 'You do not have access to this resource.',
-                        });
-                    }
-                    // else continue to read the file
-                } else {
-                    return res.json({
-                        msg: 'You do not have access to this resource.',
-                    });
-                }
-            } catch (e) {
-                console.error('Error checking .share file:', e);
-                return res.json({
-                    msg: 'You do not have access to this resource.',
-                });
-            }
+        // ONE ANSWER TO "MAY THIS PERSON READ THIS FILE", NOT A SECOND COPY OF IT.
+        //
+        // This route used to decide for itself: owner by path, else the folder .share, else
+        // refuse. That is the same rule collabUserMayAccess states, written out again, and the
+        // two had already drifted -- this copy matched the address with includes(userId), so a
+        // .share naming Jeff@... refused jeff@..., and neither copy knew about groups. A member
+        // added to a group after a project was shared with it saw the project listed and got
+        // "could not be read" on every row.
+        //
+        // The shared check also covers /public and matches addresses case-insensitively, so
+        // this is wider than what it replaces in exactly those three ways and narrower in none.
+        if (!collabUserMayAccess(c, user)) {
+            return res.json({
+                msg: 'You do not have access to this resource.',
+            });
         }
 
         try {
@@ -11410,28 +11399,13 @@ app.post("/load-pdf", async (req: Request, res: Response) => {
                 return res.status(403).json({ msg: "Security Error Logged." });
             }
 
-            if (!filePath.includes(sessionUser)) {
-                try {
-                    const dir = path.dirname(filePath);
-                    const shareFilePath = path.join(dir, ".share");
-
-                    if (!fs.existsSync(shareFilePath)) {
-                        return res.status(403).json({ msg: "Access denied." });
-                    }
-
-                    const shareData = fs.readFileSync(shareFilePath, "utf-8");
-                    const lines = shareData.split("\n").map((line: string) => line.trim());
-
-                    const isPublic = lines.includes("public");
-                    const isSharedWithUser = lines.includes(userId);
-
-                    if (!isPublic && !isSharedWithUser) {
-                        return res.status(403).json({ msg: "Access denied." });
-                    }
-                } catch (e) {
-                    console.error("Error checking .share file:", e);
-                    return res.status(403).json({ msg: "Access denied." });
-                }
+            // The fourth copy of the same rule, now asking the one that answers it. Note what
+            // this does NOT fix: baseRoot above pins this route to the caller's own folder, so
+            // a PDF inside a project shared with a group, which lives in the OWNER's folder, is
+            // refused by the containment guard before the question is ever asked. Widening that
+            // is a change to what this route may reach and is not made quietly here.
+            if (!collabUserMayAccess(filePath, user)) {
+                return res.status(403).json({ msg: "Access denied." });
             }
         }
 
@@ -12022,23 +11996,11 @@ app.get('/download-user-file', async (req, res) => {
             return res.status(403).json({ msg: 'Security Error Logged.' });
         }
 
-        // 2. ownership, or an explicit share
-        if (filePath.indexOf(puser) < 0) {
-            let allowed = false;
-            try {
-                const shareFilePath = path.posix.join(path.posix.dirname(filePath), '.share');
-                if (fs.existsSync(shareFilePath)) {
-                    const lines = fs.readFileSync(shareFilePath, 'utf-8')
-                        .split('\n').map((l: string) => l.trim());
-                    allowed = lines.includes('/public') || lines.includes('public') || lines.includes(user);
-                }
-            } catch (e) {
-                allowed = false;
-            }
-            if (!allowed) {
-                console.log('[download-user-file] refused, not the owner and not shared:', filePath);
-                return res.status(403).json({ msg: 'You do not have access to this resource.' });
-            }
+        // 2. ownership, a share, or a group -- the same check the read routes use, because a
+        // project somebody may open is a project whose files they may fetch.
+        if (!collabUserMayAccess(filePath, user)) {
+            console.log('[download-user-file] refused, not the owner, not shared, no group:', filePath);
+            return res.status(403).json({ msg: 'You do not have access to this resource.' });
         }
 
         let st: any;
