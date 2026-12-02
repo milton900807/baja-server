@@ -12868,6 +12868,97 @@ function groupMay(g: any, who: string): boolean {
 // be able to see that the name is taken -- a create that fails on a name they could not know was
 // in use is a create that looks broken. `mine` says whether they are in it, so a screen can show
 // their own first without asking a second question.
+// WHY A FILE WAS REFUSED, ANSWERED BY THE CHECK ITSELF.
+//
+// This exists because three fixes in a row were aimed from a screenshot of a red label. "No
+// access" says a refusal happened and nothing about which of the half-dozen reasons it was, so
+// each round guessed, and twice the guess was wrong. The check already knows; it just had no way
+// to say so.
+//
+// It reports the VERDICT by calling collabUserMayAccess, the same function the read routes call,
+// rather than working the answer out again -- a diagnostic that reasons independently is a
+// second implementation that can agree with the code while both are wrong. Everything else here
+// is the INPUTS to that call: the path it resolved to, whether the file is there, and for each
+// group the caller is in, the project paths it compared and whether each matched.
+//
+// ONLY ABOUT YOURSELF. The user asked about must be the caller, so this tells nobody anything
+// they could not find out by opening the file and seeing what happened.
+app.get(['/access/why', '/api/access/why'], (req: any, res: any) => {
+    const who = callerEmail(req);
+    const asked = ('' + ((req.query || {}).user || who || '')).trim().toLowerCase();
+    if (!asked) return res.status(400).json({ error: 'Nobody is signed in.' });
+    if (!who || asked !== ('' + who).trim().toLowerCase()) {
+        return res.status(403).json({ error: 'This only answers about the caller.' });
+    }
+
+    const raw = '' + ((req.query || {}).path || '');
+    if (!raw) return res.status(400).json({ error: 'No path was given.' });
+
+    // The same path arithmetic POST /load-file does, so the canon path examined here is the one
+    // that route would have examined.
+    let c = path.join(userData, raw);
+    const puser = encodeEmail(asked);
+    if (c.indexOf('/myfiles/') >= 0) c = c.replace('/myfiles/', '/' + puser + '/');
+    else c = c.replace('/user/', '/' + puser + '/');
+    c = c.replace(/\/+/g, '/');
+
+    const norm = (x: any) => ('' + (x || '')).replace(/\\/g, '/').replace(/\/+/g, '/')
+        .replace(/^\//, '').replace(/\/$/, '').toLowerCase();
+    const target = norm(c);
+
+    const groups: any[] = [];
+    try {
+        for (const g of allGroups()) {
+            const inIt = groupMay(g, asked);
+            const projects = (Array.isArray(g.projects) ? g.projects : []).map((pr: any) => {
+                const rel = norm(pr && pr.path);
+                const abs = path.join(userData, '' + ((pr && pr.path) || ''));
+                return {
+                    recorded: ('' + ((pr && pr.path) || '')),
+                    comparedAs: rel,
+                    matchesThisPath: !!rel && (target === rel || target.endsWith('/' + rel)),
+                    projectFileOnDisk: fs.existsSync(abs)
+                };
+            });
+            groups.push({
+                name: g.name, slug: g.slug,
+                createdBy: g.createdBy || null,
+                members: Array.isArray(g.members) ? g.members : [],
+                callerIsInIt: inIt,
+                whyInIt: inIt
+                    ? ((('' + (g.createdBy || '')).trim().toLowerCase() === asked)
+                        ? 'created it' : 'named in members')
+                    : 'neither created it nor named in members',
+                projects: projects
+            });
+        }
+    } catch (e: any) {
+        groups.push({ error: 'the groups could not be read: ' + (e && e.message) });
+    }
+
+    let shareNames: any = null;
+    try {
+        const f = path.join(path.dirname(c), '.share');
+        shareNames = fs.existsSync(f)
+            ? (fs.readFileSync(f, 'utf-8').split('\n').map((l: string) => l.trim())
+                .filter(Boolean).indexOf(asked) >= 0 ? 'names you' : 'exists, does not name you')
+            : 'no .share file in that folder';
+    } catch (e) { shareNames = 'could not be read'; }
+
+    return res.json({
+        caller: asked,
+        askedFor: raw,
+        resolvedTo: c,
+        comparedAs: target,
+        fileOnDisk: (() => { try { return fs.existsSync(c); } catch (e) { return false; } })(),
+        ownerOfThePath: c.indexOf(puser) >= 0,
+        dotShare: shareNames,
+        groups: groups,
+        // The real answer, from the function the read routes use.
+        mayRead: collabUserMayAccess(c, asked)
+    });
+});
+
 app.get(['/groups', '/api/groups'], (req: any, res: any) => {
     const who = callerEmail(req);
     const rows = allGroups().map((g: any) => ({
