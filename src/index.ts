@@ -4620,9 +4620,9 @@ function groupGrantsAccess(canon: string, user: string): boolean {
 
     try {
         for (const g of allGroups()) {
-            const members = (Array.isArray(g.members) ? g.members : [])
-                .map((m: any) => ('' + (m || '')).trim().toLowerCase());
-            if (members.indexOf(who) < 0) continue;
+            // The same question the projects page and the group screens ask, not a second
+            // answer to it.
+            if (!groupMay(g, who)) continue;
 
             for (const pr of (Array.isArray(g.projects) ? g.projects : [])) {
                 const rel = '' + ((pr && pr.path) || '');
@@ -12845,11 +12845,23 @@ function allGroups(): any[] {
 const GROUP_MEMBERS_MAX = 200;
 const GROUP_PROJECTS_MAX = 200;
 
+// WHO IS IN A GROUP, ASKED IN ONE PLACE.
+//
+// The creator counts as being in it: they can change the group and the projects page lists its
+// projects for them, so a creator who never added their own address to members is in it by every
+// other measure. groupGrantsAccess used to scan members itself and did not count them, which is
+// exactly the gap that let a member see the projects listed and be refused when opening one --
+// the same fault as the four copies of the access rule, in the membership question instead.
+//
+// Both sides are trimmed as well as lowercased: a group file written with a trailing space in an
+// address would otherwise be a member to one caller and a stranger to another.
 function groupMay(g: any, who: string): boolean {
-    if (!g || !who) return false;
-    if (('' + (g.createdBy || '')).toLowerCase() === who) return true;
+    if (!g) return false;
+    const w = ('' + (who || '')).trim().toLowerCase();
+    if (!w) return false;
+    if (('' + (g.createdBy || '')).trim().toLowerCase() === w) return true;
     return (Array.isArray(g.members) ? g.members : [])
-        .map((m: any) => ('' + (m || '')).toLowerCase()).indexOf(who) >= 0;
+        .map((m: any) => ('' + (m || '')).trim().toLowerCase()).indexOf(w) >= 0;
 }
 
 // EVERY GROUP, NOT ONLY THE CALLER'S. The names are global, so somebody about to make one has to
