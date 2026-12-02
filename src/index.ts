@@ -4556,27 +4556,88 @@ function groupGrantsAccess(canon: string, user: string): boolean {
     if (!canon || !user) return false;
     const who = ('' + user).trim().toLowerCase();
     if (!who) return false;
+
     // Both sides normalised the same way before any comparison: a path that differs only by a
-    // leading slash or a doubled separator is the same path, and a check that says otherwise
-    // fails open for nobody but closed for somebody who should be let in.
-    const norm = (x: string) => ('' + (x || '')).replace(/\\/g, '/').replace(/\/+/g, '/')
+    // leading slash or a doubled separator is the same path.
+    const norm = (x: any) => ('' + (x || '')).replace(/\\/g, '/').replace(/\/+/g, '/')
         .replace(/^\//, '').replace(/\/$/, '').toLowerCase();
+
     const target = norm(canon);
     if (!target) return false;
+
+    // THE TWO PATHS ARE NOT IN THE SAME FRAME, AND COMPARING THEM WHOLE MATCHES NOTHING.
+    //
+    // A group records a project the way the client names it, which begins at the owner's
+    // encoded address: "/<ownerhex>/projects/dnm1.project". canon is the path on disk, which
+    // begins at the drive: "<userData>/<ownerhex>/projects/dnm1.project". Compared whole, those
+    // are never equal, so the grant fired for nobody. The first version of this passed its test
+    // because the test handed it drive-relative paths on BOTH sides, which is not what either
+    // side actually holds.
+    //
+    // Matched at a path boundary, so a group path can never match a partial segment.
+    const isTail = (rel: any) => {
+        const r = norm(rel);
+        if (!r) return false;
+        return target === r || target.endsWith('/' + r);
+    };
+
+    // WHAT A PROJECT IS, WHICH IS NOT THE FOLDER IT SITS IN.
+    //
+    // Granting the containing folder was wrong here and would have been quiet about it: these
+    // projects live together in one "projects" folder, so the folder holds every project in the
+    // account, including ones nobody put in a group. A project is the .project file plus the
+    // files that file lists, and that is what opening it needs.
+    //
+    // The listed files must sit under the SAME owner as the project. Otherwise anybody could
+    // write another person's path into their own project document, put it in a group, and read
+    // somebody else's files through it.
+    const filesOfProject = (rel: string): string[] => {
+        const out: string[] = [];
+        try {
+            const abs = path.join(userData, rel);
+            const ownerSeg = norm(rel).split('/')[0];
+            if (!ownerSeg) return out;
+            let doc: any = null;
+            const raw = fs.readFileSync(abs);
+            try {
+                doc = JSON.parse(pako.inflate(stringToBinary(raw.toString()), { to: 'string' }));
+            } catch (e) {
+                doc = JSON.parse(raw.toString());
+            }
+            if (!doc || doc.kind !== 'project') return out;
+            const named: any[] = [];
+            if (doc.primary) named.push(doc.primary);
+            for (const f of (Array.isArray(doc.files) ? doc.files : [])) {
+                if (f && f.path) named.push(f.path);
+            }
+            for (const q of named) {
+                const n = norm(q);
+                if (n && n.split('/')[0] === ownerSeg) out.push(n);
+            }
+        } catch (e) { /* a project that cannot be read lists nothing */ }
+        return out;
+    };
+
     try {
         for (const g of allGroups()) {
             const members = (Array.isArray(g.members) ? g.members : [])
                 .map((m: any) => ('' + (m || '')).trim().toLowerCase());
             if (members.indexOf(who) < 0) continue;
+
             for (const pr of (Array.isArray(g.projects) ? g.projects : [])) {
-                const raw = norm(pr && pr.path);
-                if (!raw) continue;
-                // The project is a .project FILE; what the group opens is the folder it sits
-                // in, which is where the design and the workbook are. Compared at a path
-                // boundary, so "SPTLC2" never matches "SPTLC2-archive".
-                const dir = raw.replace(/\/[^/]*$/, '');
-                if (!dir) continue;
-                if (target === raw || target === dir || target.indexOf(dir + '/') === 0) return true;
+                const rel = '' + ((pr && pr.path) || '');
+                if (!norm(rel)) continue;
+
+                // The project file itself.
+                if (isTail(rel)) return true;
+
+                // And the files it is made of. Read only once the cheaper answer has said no.
+                for (const f of filesOfProject(rel)) {
+                    if (isTail(f)) return true;
+                    // A design is a folder on this drive as often as it is a file, so anything
+                    // under one of the listed paths comes with it.
+                    if (target.endsWith('/' + f) || target.indexOf('/' + f + '/') >= 0) return true;
+                }
             }
         }
     } catch (e) { /* a group that cannot be read grants nothing */ }
