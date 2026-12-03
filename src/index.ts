@@ -12954,8 +12954,28 @@ app.get(['/access/why', '/api/access/why'], (req: any, res: any) => {
         ownerOfThePath: c.indexOf(puser) >= 0,
         dotShare: shareNames,
         groups: groups,
-        // The real answer, from the function the read routes use.
-        mayRead: collabUserMayAccess(c, asked)
+
+        // THE TWO ANSWERS SEPARATELY, because they can disagree and that tells you where to
+        // look. matchesThisPath above is this route working the comparison out; groupGrants is
+        // the group check itself; mayRead is the wrapper the read routes call. Group matched but
+        // groupGrants false means the group check refused for another reason; groupGrants true
+        // but mayRead false means the wrapper never asked it.
+        groupGrants: groupGrantsAccess(c, asked),
+        mayRead: collabUserMayAccess(c, asked),
+
+        // WHICH CODE IS ACTUALLY RUNNING. The server is patched rather than rebuilt, so "the
+        // source says it returns true" has been a wrong answer twice: the question is what the
+        // process has loaded. A function prints its own body, so this reports the live one by
+        // the features each fix added, and no deploy has to be taken on trust again.
+        running: {
+            groupCheckComparesPathTails: ('' + groupGrantsAccess).indexOf('endsWith') >= 0,
+            groupCheckReadsProjectFiles: ('' + groupGrantsAccess).indexOf('filesOfProject') >= 0,
+            groupCheckAsksGroupMay: ('' + groupGrantsAccess).indexOf('groupMay(') >= 0,
+            membershipCountsTheCreator: ('' + groupMay).indexOf('createdBy') >= 0,
+            sharedCheckAsksTheGroup: ('' + collabUserMayAccess).indexOf('groupGrantsAccess') >= 0,
+            sharedCheckAsksTheGroupWithoutAShareFile:
+                /existsSync\(f\)\s*\)\s*\{/.test('' + collabUserMayAccess)
+        }
     });
 });
 
