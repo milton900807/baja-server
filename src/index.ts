@@ -12868,6 +12868,27 @@ function groupMay(g: any, who: string): boolean {
 // be able to see that the name is taken -- a create that fails on a name they could not know was
 // in use is a create that looks broken. `mine` says whether they are in it, so a screen can show
 // their own first without asking a second question.
+// WHICH CODE IS ACTUALLY RUNNING. The server is patched rather than rebuilt, so "the source
+// says it returns true" has been a wrong answer twice: the question is not what this file says,
+// it is what the process has loaded. A function prints its own body, so each fix is reported by
+// a feature its code contains, and no deploy has to be taken on trust again.
+function runningFingerprint(): any {
+    const grant = '' + groupGrantsAccess;
+    const wrap = '' + collabUserMayAccess;
+    return {
+        groupCheckComparesPathTails: grant.indexOf('endsWith') >= 0,
+        groupCheckReadsProjectFiles: grant.indexOf('filesOfProject') >= 0,
+        groupCheckAsksGroupMay: grant.indexOf('groupMay(') >= 0,
+        membershipCountsTheCreator: ('' + groupMay).indexOf('createdBy') >= 0,
+        sharedCheckAsksTheGroup: wrap.indexOf('groupGrantsAccess') >= 0,
+        // The wrapper must reach the group check when the folder has NO .share file, which is
+        // the case every one of these projects is in. An early return there is the one shape
+        // that produces a group which matches and a verdict that refuses.
+        sharedCheckAsksTheGroupWithoutAShareFile:
+            wrap.indexOf('groupGrantsAccess') >= 0 && !/existsSync\(f\)\)\s*return false/.test(wrap)
+    };
+}
+
 // WHY A FILE WAS REFUSED, ANSWERED BY THE CHECK ITSELF.
 //
 // This exists because three fixes in a row were aimed from a screenshot of a red label. "No
@@ -12891,8 +12912,13 @@ app.get(['/access/why', '/api/access/why'], (req: any, res: any) => {
         return res.status(403).json({ error: 'This only answers about the caller.' });
     }
 
+    // WITH NO PATH, IT STILL ANSWERS WHICH CODE IS RUNNING. The deploy asks for this after it
+    // restarts, so a patch that did not land is reported by the deploy itself rather than found
+    // an hour later from a red label. There is no path to report on, so nothing else is.
     const raw = '' + ((req.query || {}).path || '');
-    if (!raw) return res.status(400).json({ error: 'No path was given.' });
+    if (!raw) {
+        return res.json({ caller: asked, running: runningFingerprint() });
+    }
 
     // The same path arithmetic POST /load-file does, so the canon path examined here is the one
     // that route would have examined.
@@ -12963,19 +12989,7 @@ app.get(['/access/why', '/api/access/why'], (req: any, res: any) => {
         groupGrants: groupGrantsAccess(c, asked),
         mayRead: collabUserMayAccess(c, asked),
 
-        // WHICH CODE IS ACTUALLY RUNNING. The server is patched rather than rebuilt, so "the
-        // source says it returns true" has been a wrong answer twice: the question is what the
-        // process has loaded. A function prints its own body, so this reports the live one by
-        // the features each fix added, and no deploy has to be taken on trust again.
-        running: {
-            groupCheckComparesPathTails: ('' + groupGrantsAccess).indexOf('endsWith') >= 0,
-            groupCheckReadsProjectFiles: ('' + groupGrantsAccess).indexOf('filesOfProject') >= 0,
-            groupCheckAsksGroupMay: ('' + groupGrantsAccess).indexOf('groupMay(') >= 0,
-            membershipCountsTheCreator: ('' + groupMay).indexOf('createdBy') >= 0,
-            sharedCheckAsksTheGroup: ('' + collabUserMayAccess).indexOf('groupGrantsAccess') >= 0,
-            sharedCheckAsksTheGroupWithoutAShareFile:
-                /existsSync\(f\)\s*\)\s*\{/.test('' + collabUserMayAccess)
-        }
+        running: runningFingerprint()
     });
 });
 
