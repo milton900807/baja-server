@@ -5506,7 +5506,37 @@ app.post("/upload", (req, res) => {
                 uploadPath = path.join(key, puser, ".models");
             } else if (type === "data") {
                 const key = getKey("user");
-                uploadPath = pathr ? path.join(key, puser, pathr) : path.join(key, puser);
+                // THE DRIVE ROOT ARRIVES AS THE CALLER'S EMAIL, AND THIS MADE A FOLDER OUT OF
+                // IT. manchester/fb.js opens its browser at '/' + getUser(), so every path it
+                // reports is rooted at the plain address: an upload to the root sent
+                // path=/someone@example.com/ and the join below put the file in
+                // <key>/<encodeEmail>/someone@example.com instead of the root itself.
+                //
+                // The listing route has answered this since it was written, with
+                // replaceEmailsWithPlaceholder and then reduceContiguousNodes: an email
+                // anywhere in a path becomes the caller's encoded folder, and the doubled
+                // folder that produces collapses. Calling those two, in that order, is what
+                // keeps upload and listing agreeing about where a path points. Working the
+                // rule out again here is how they would come to disagree, and a disagreement
+                // between them is a file written somewhere the browser will not look.
+                let want = pathr ? path.join(key, puser, pathr) : path.join(key, puser);
+                want = replaceEmailsWithPlaceholder(want, puser);
+                want = reduceContiguousNodes(want, puser);
+
+                // AND path.join NORMALIZES AS IT GOES, so a pathr of ../../.. resolved clean
+                // out of the drive and this route wrote wherever it landed. The listing route
+                // refuses that; nothing here did. The check is after the rewrites above
+                // because they are what decides the final path.
+                const root = path.join(key, puser);
+                want = path.normalize(want);
+                if (want.length > 1) {
+                    want = want.replace(/[\/\\]+$/, "") || want;
+                }
+                if (want !== root && !want.startsWith(root + path.sep)) {
+                    console.error("upload refused, resolved outside the drive:", want);
+                    return res.status(400).json({ failed: "Security Error Logged." });
+                }
+                uploadPath = want;
             }
 
             ensureDirectoryExists(uploadPath);
